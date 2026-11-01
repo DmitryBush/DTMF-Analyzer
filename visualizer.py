@@ -1,0 +1,356 @@
+"""
+Визуализация DTMF-сигналов в реальном времени.
+
+Использует matplotlib.animation.FuncAnimation для неблокирующего
+обновления графиков в отдельном потоке.
+
+Состав графика:
+  1. Осциллограмма — временное представление сигнала
+  2. Амплитудный спектр — с маркерами на частотах DTMF
+  3. Текстовый блок с текущим вердиктом
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Dict, List, Optional
+
+import matplotlib
+
+# Автоматический выбор доступного backend
+_available_backends = ["TkAgg", "Qt5Agg", "Qt4Agg", "WXAgg", "Agg"]
+_backend_selected = False
+for _backend in _available_backends:
+    try:
+        matplotlib.use(_backend, force=True)
+        _backend_selected = True
+        break
+    except Exception:
+        continue
+if not _backend_selected:
+    matplotlib.use("Agg", force=True)
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+from matplotlib.lines import Line2D
+import numpy as np
+
+from config import Config
+
+logger: logging.Logger = logging.getLogger("dtmf.visualizer")
+
+
+class DTMFVisualizer:
+    """
+    Визуализация DTMF-анализа в реальном времени.
+
+    Создаёт окно matplotlib с двумя подграфиками:
+    - Осциллограмма (верхний)
+    - Спектр с маркерами DTMF (нижний)
+
+    Пример:
+        >>> config = Config()
+        >>> viz = DTMFVisualizer(config)
+        >>> viz.start()
+        >>> viz.update(data, energies, detected_symbol)
+        >>> # ... later ...
+        >>> viz.stop()
+    """
+
+    def __init__(self, config: Config) -> None:
+        """
+        Инициализация визуализатора.
+
+        Args:
+            config: Объект конфигурации.
+        """
+        self._config: Config = config
+        self._fig: Optional[plt.Figure] = None
+        self._ax_osc: Optional[plt.Axes] = None
+        self._ax_spec: Optional[plt.Axes] = None
+        self._line_osc: Optional[Line2D] = None
+        self._line_spec: Optional[Line2D] = None
+        self._markers: List[Line2D] = []
+        self._marker_low: Optional[Line2D] = None
+        self._marker_high: Optional[Line2D] = None
+        self._text_symbol: Optional[plt.Text] = None
+        self._text_rms: Optional[plt.Text] = None
+        self._animation: Optional[FuncAnimation] = None
+        self._lock: threading.Lock = threading.Lock()
+
+        # Данные для графиков
+        self._time_data: List[float] = []
+        self._spec_data: Dict[str, float] = {}
+        self._detected_symbol: Optional[str] = None
+        self._rms_value: float = 0.0
+        self._state_label: str = "IDLE"
+
+        # Настройка шрифтов
+        plt.rcParams.update({
+            "font.size": 10,
+            "axes.titlesize": 11,
+            "axes.labelsize": 9,
+        })
+
+    # ------------------------------------------------------------------
+    # Создание графика
+    # ------------------------------------------------------------------
+    def _create_figure(self) -> None:
+        """Создать фигуру matplotlib с подграфиками."""
+        self._fig, (self._ax_osc, self._ax_spec) = plt.subplots(
+            2, 1,
+            figsize=(10, 8),
+            constrained_layout=True,
+        )
+        self._fig.suptitle(
+            "DTMF Analyzer — Real-time Signal Analysis",
+            fontsize=14, fontweight="bold",
+        )
+
+        # --- Осциллограмма ---
+        self._ax_osc.set_title("Oscilloscope (Time Domain)")
+        self._ax_osc.set_xlabel("Time (samples)")
+        self._ax_osc.set_ylabel("Amplitude")
+        self._ax_osc.grid(True, alpha=0.3)
+
+        n_history: int = min(self._config.history_length, 4096)
+        t_axis: np.ndarray = np.arange(-n_history, 0, dtype=np.float64)
+
+        self._line_osc, = self._ax_osc.plot(
+            t_axis, np.zeros(n_history),
+            color="#1f77b4", linewidth=0.8, alpha=0.8,
+        )
+        self._ax_osc.set_ylim(-1.1, 1.1)
+
+        # --- Спектр ---
+        self._ax_spec.set_title(
+            "Spectrum (Frequency Domain) — DTMF Detection",
+        )
+        self._ax_spec.set_xlabel("Frequency (Hz)")
+        self._ax_spec.set_ylabel("Energy")
+        self._ax_spec.grid(True, alpha=0.3)
+
+        # Частотная ось
+        n_fft: int = min(self._config.fft_bins, self._config.chunk_size)
+        self._freq_axis: np.ndarray = np.fft.rfftfreq(
+            n_fft, d=1.0 / self._config.sample_rate,
+        )
+        max_freq: float = min(self._config.sample_rate / 2, 2000)
+
+        self._line_spec, = self._ax_spec.plot(
+            self._freq_axis, np.zeros_like(self._freq_axis),
+            color="#d62728", linewidth=1.0,
+        )
+        self._ax_spec.set_xlim(0, max_freq)
+        self._ax_spec.set_ylim(0, None)
+
+        # Вертикальные линии на целевых частотах DTMF
+        colors_dtmf: List[str] = [
+            "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b",
+            "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+        ]
+        for i, freq in enumerate(self._config.all_dtmf_freqs):
+            color = colors_dtmf[i % len(colors_dtmf)]
+            line = self._ax_spec.axvline(
+                x=freq, color=color, linestyle="--",
+                alpha=0.25, linewidth=0.8,
+            )
+            self._markers.append(line)
+
+        # Маркеры для обнаруженных частот
+        self._marker_low, = self._ax_spec.plot(
+            [], [], "o", color="gold", markersize=12,
+            label="Low freq detected", zorder=10,
+        )
+        self._marker_high, = self._ax_spec.plot(
+            [], [], "o", color="cyan", markersize=12,
+            label="High freq detected", zorder=10,
+        )
+        self._ax_spec.legend(loc="upper right", fontsize=8)
+
+        # --- Текстовые блоки ---
+        self._text_symbol = self._fig.text(
+            0.5, 0.01,
+            "Symbol: —",
+            ha="center", va="bottom",
+            fontsize=16, fontweight="bold",
+            bbox=dict(
+                boxstyle="round,pad=0.4",
+                facecolor="lightyellow", alpha=0.8,
+            ),
+            transform=self._fig.transFigure,
+        )
+
+        self._text_rms = self._fig.text(
+            0.02, 0.01,
+            "RMS: 0.000\nState: IDLE",
+            ha="left", va="bottom",
+            fontsize=9, family="monospace",
+            transform=self._fig.transFigure,
+        )
+
+    # ------------------------------------------------------------------
+    # Обновление данных
+    # ------------------------------------------------------------------
+    def update(
+            self,
+            audio_data: np.ndarray,
+            energies: Dict[str, float],
+            detected_symbol: Optional[str],
+            state_label: str = "IDLE",
+    ) -> None:
+        """
+        Обновить все данные для визуализации.
+
+        Args:
+            audio_data: Аудио-чанк для осциллограммы.
+            energies: Словарь энергий {частота: значение}.
+            detected_symbol: Обнаруженный символ или None.
+            state_label: Текстовое состояние debounce.
+        """
+        with self._lock:
+            self._update_oscilloscope(audio_data)
+            self._update_spectrum(energies, detected_symbol)
+            self._detected_symbol = detected_symbol
+            self._state_label = state_label
+            self._update_text()
+
+    def _update_oscilloscope(self, audio_data: np.ndarray) -> None:
+        """Обновить данные осциллограммы."""
+        if audio_data is None or len(audio_data) == 0:
+            return
+        self._time_data = audio_data.tolist()
+        self._rms_value = float(np.sqrt(
+            np.mean(np.square(audio_data.astype(np.float64)))
+        ))
+
+    def _update_spectrum(
+            self,
+            energies: Dict[str, float],
+            detected_symbol: Optional[str],
+    ) -> None:
+        """Обновить данные спектра и маркеры."""
+        self._spec_data = energies
+
+    def _update_text(self) -> None:
+        """Обновить текстовые блоки на графике."""
+        symbol_text: str = (
+            f"Symbol: {self._detected_symbol}"
+            if self._detected_symbol else "Symbol: —"
+        )
+        if self._text_symbol:
+            self._text_symbol.set_text(symbol_text)
+            facecolor = "lightgreen" if self._detected_symbol else "lightyellow"
+            if self._text_symbol.get_bbox_patch():
+                self._text_symbol.get_bbox_patch().set_facecolor(facecolor)
+
+        if self._text_rms:
+            self._text_rms.set_text(
+                f"RMS: {self._rms_value:.4f}\nState: {self._state_label}"
+            )
+
+    # ------------------------------------------------------------------
+    # Callback для FuncAnimation
+    # ------------------------------------------------------------------
+    def _animate(self, frame: int) -> tuple:
+        """
+        Callback для FuncAnimation. Вызывается каждый кадр.
+
+        Args:
+            frame: Номер кадра.
+
+        Returns:
+            Список обновлённых Artist'ов.
+        """
+        with self._lock:
+            # Обновляем осциллограмму
+            if self._line_osc and self._time_data:
+                n: int = len(self._time_data)
+                t_axis: np.ndarray = np.arange(-n, 0, dtype=np.float64)
+                self._line_osc.set_data(t_axis, self._time_data)
+
+            # Обновляем спектр — строим полный спектр из energies
+            if self._line_spec and self._freq_axis is not None:
+                spec_values: np.ndarray = np.zeros(len(self._freq_axis))
+                for freq_str, energy in self._spec_data.items():
+                    try:
+                        freq_val: float = float(freq_str)
+                        idx: int = int(round(
+                            freq_val * self._config.chunk_size
+                            / self._config.sample_rate
+                        ))
+                        if 0 <= idx < len(spec_values):
+                            spec_values[idx] = energy
+                    except (ValueError, TypeError):
+                        continue
+                self._line_spec.set_data(self._freq_axis, spec_values)
+
+            # Обновляем маркеры на частотах обнаруженного символа
+            if (
+                    self._detected_symbol
+                    and self._config.symbols
+            ):
+                low_freq: int = 0
+                high_freq: int = 0
+                for (low, high), sym in self._config.symbols.items():
+                    if sym == self._detected_symbol:
+                        low_freq = low
+                        high_freq = high
+                        break
+
+                if self._marker_low and low_freq > 0:
+                    self._marker_low.set_data([low_freq], [0.0])
+                if self._marker_high and high_freq > 0:
+                    self._marker_high.set_data([high_freq], [0.0])
+
+        return (
+            self._line_osc or [],
+            self._line_spec or [],
+            self._marker_low or [],
+            self._marker_high or [],
+        )
+
+    # ------------------------------------------------------------------
+    # Управление жизненным циклом
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        """
+        Запустить визуализацию.
+
+        Создаёт фигуру и запускает FuncAnimation.
+        """
+        logger.info("Starting visualizer")
+        self._create_figure()
+
+        self._animation = FuncAnimation(
+            self._fig,
+            self._animate,
+            interval=50,
+            blit=False,
+            cache_frame_data=False,
+            save_count=0,
+        )
+
+        # Включаем интерактивный режим и показываем окно
+        plt.ion()
+        self._fig.show()
+        logger.info("Visualizer started")
+
+    def stop(self) -> None:
+        """Остановить визуализацию и закрыть окно."""
+        logger.info("Stopping visualizer")
+        if self._animation is not None:
+            self._animation.event_source.stop()
+            self._animation = None
+        try:
+            plt.close(self._fig)
+        except Exception as exc:
+            logger.error("Error closing figure: %s", exc)
+        logger.info("Visualizer stopped")
+
+    def __enter__(self) -> "DTMFVisualizer":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[no-untyped-def]
+        self.stop()
