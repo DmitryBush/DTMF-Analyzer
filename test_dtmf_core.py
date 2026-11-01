@@ -514,7 +514,8 @@ class TestAudioCapture:
                 mock_stream.return_value.__exit__ = MagicMock()
                 mock_stream.return_value.start = MagicMock()
                 mock_stream.return_value.stop = MagicMock()
-                mock_default.__getitem__ = MagicMock(return_value=MagicMock())
+                # sd.default.device должен возвращать кортеж с индексом устройства
+                mock_default.device = (0,)
 
                 config = Config()
                 with AudioCapture(config) as capture:
