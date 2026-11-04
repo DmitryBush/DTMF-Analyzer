@@ -349,9 +349,10 @@ class DTMFAnalyzer:
             )
             while self._running and not self._shutdown_event.is_set():
                 self._shutdown_event.wait(timeout=0.05)
-                # Обработка GUI событий (без plt.pause, который может мешать audio)
+                # FuncAnimation сам обновляет график через _animate callback.
+                # canvas.draw() вызывать НЕ нужно — он дублирует работу FuncAnimation
+                # (Оптимизация 2: убираем двойную перерисовку)
                 if self._visualizer and self._visualizer._fig:
-                    self._visualizer._fig.canvas.draw()
                     self._visualizer._fig.canvas.flush_events()
 
             # Проверить, почему остановилось
