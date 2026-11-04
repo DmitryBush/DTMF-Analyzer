@@ -67,7 +67,7 @@ class AudioCapture:
         self._stream: Optional[sd.InputStream] = None
         self._running: bool = False
         self._latest_chunk: Optional[np.ndarray] = None
-        self._history: deque[np.ndarray] = deque(maxlen=200)
+        self._history: deque[np.ndarray] = deque(maxlen=50)
         # Статистика для диагностики
         self._frame_count: int = 0
         self._xrun_count: int = 0
@@ -121,11 +121,12 @@ class AudioCapture:
         else:
             data = indata
 
-        # Копируем данные — критически важно не делать ничего тяжелого
+        # Сохраняем ссылку без copy — копирование будет в get_chunk()
+        # sounddevice может переиспользовать буфер, поэтому get_chunk() делает .copy()
         with self._lock:
-            self._latest_chunk = data.copy()
-            self._buffer.append(data.copy())
-            self._history.append(data.copy())
+            self._latest_chunk = data
+            self._buffer.append(data)
+            self._history.append(data)
 
     # ------------------------------------------------------------------
     # Публичные методы

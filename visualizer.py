@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib
 
@@ -79,11 +79,34 @@ class DTMFVisualizer:
         self._lock: threading.Lock = threading.Lock()
 
         # Данные для графиков
-        self._time_data: List[float] = []
+        self._time_data: np.ndarray = np.zeros(0, dtype=np.float64)
         self._spec_data: Dict[str, float] = {}
+        # Предвычисленный массив спектра — обновляется в _update_spectrum
+        # Размер = rfft output size = chunk_size/2 + 1
+        n_fft: int = min(self._config.fft_bins, self._config.chunk_size)
+        n_rfft: int = n_fft // 2 + 1
+        self._spec_array: np.ndarray = np.zeros(n_rfft, dtype=np.float64)
         self._detected_symbol: Optional[str] = None
+        # Предвычисленные частоты обнаруженного символа (без поиска по словарю)
+        self._detected_low_freq: float = 0.0
+        self._detected_high_freq: float = 0.0
         self._rms_value: float = 0.0
         self._state_label: str = "IDLE"
+
+        # Оптимизация 4: Предвычисленная ось времени для осциллограммы
+        self._osc_t_axis: np.ndarray = np.arange(
+            -self._config.chunk_size, 0, dtype=np.float64
+        )
+
+        # Оптимизация 5: Прямой маппинг символ → (low_freq, high_freq) — O(1)
+        self._symbol_freqs: Dict[str, Tuple[float, float]] = {
+            sym: (float(low), float(high))
+            for (low, high), sym in self._config.symbols.items()
+        }
+
+        # Оптимизация 6: Текстовые данные хранятся отдельно от Artist
+        self._text_symbol_text: str = "Symbol: —"
+        self._text_rms_text: str = "RMS: 0.000\nState: IDLE"
 
         # Настройка шрифтов
         plt.rcParams.update({
@@ -97,11 +120,14 @@ class DTMFVisualizer:
     # ------------------------------------------------------------------
     def _create_figure(self) -> None:
         """Создать фигуру matplotlib с подграфиками."""
+        # Оптимизация 3: Убран constrained_layout (дорогой пересчёт каждый кадр)
+        # tight_layout вызывается ОДИН РАЗ при создании
         self._fig, (self._ax_osc, self._ax_spec) = plt.subplots(
             2, 1,
-            figsize=(10, 8),
-            constrained_layout=True,
+            figsize=(8, 6),  # Уменьшен для экономии памяти GPU
         )
+        # rect оставляет место для suptitle сверху и bottom text снизу
+        self._fig.tight_layout(rect=[0, 0.03, 1, 0.95])
         self._fig.suptitle(
             "DTMF Analyzer — Real-time Signal Analysis",
             fontsize=14, fontweight="bold",
@@ -113,11 +139,12 @@ class DTMFVisualizer:
         self._ax_osc.set_ylabel("Amplitude")
         self._ax_osc.grid(True, alpha=0.3)
 
-        n_history: int = min(self._config.history_length, 4096)
-        t_axis: np.ndarray = np.arange(-n_history, 0, dtype=np.float64)
+        # Осциллограмма показывает один чанк (размер = chunk_size)
+        n_osc: int = self._config.chunk_size
+        t_axis: np.ndarray = np.arange(-n_osc, 0, dtype=np.float64)
 
         self._line_osc, = self._ax_osc.plot(
-            t_axis, np.zeros(n_history),
+            t_axis, np.zeros(n_osc),
             color="#1f77b4", linewidth=0.8, alpha=0.8,
         )
         self._ax_osc.set_ylim(-1.1, 1.1)
@@ -134,6 +161,11 @@ class DTMFVisualizer:
         n_fft: int = min(self._config.fft_bins, self._config.chunk_size)
         self._freq_axis: np.ndarray = np.fft.rfftfreq(
             n_fft, d=1.0 / self._config.sample_rate,
+        )
+        # Кэш индексов для быстрого маппинга частот DTMF → бин спектра
+        self._spec_indices: np.ndarray = np.array(
+            [int(round(f * n_fft / self._config.sample_rate)) for f in self._config.all_dtmf_freqs],
+            dtype=np.intp,
         )
         max_freq: float = min(self._config.sample_rate / 2, 2000)
 
@@ -213,15 +245,32 @@ class DTMFVisualizer:
             self._update_spectrum(energies, detected_symbol)
             self._detected_symbol = detected_symbol
             self._state_label = state_label
-            self._update_text()
+            # Оптимизация 5: O(1) lookup вместо O(16) цикла
+            if detected_symbol:
+                self._detected_low_freq, self._detected_high_freq = self._symbol_freqs.get(
+                    detected_symbol, (0.0, 0.0)
+                )
+            else:
+                self._detected_low_freq = 0.0
+                self._detected_high_freq = 0.0
+            # Оптимизация 6: сохраняем текстовые данные, визуальное обновление — в _animate()
+            self._text_symbol_text = (
+                f"Symbol: {self._detected_symbol}"
+                if self._detected_symbol else "Symbol: —"
+            )
+            self._text_rms_text = (
+                f"RMS: {self._rms_value:.4f}\nState: {self._state_label}"
+            )
 
     def _update_oscilloscope(self, audio_data: np.ndarray) -> None:
         """Обновить данные осциллограммы."""
         if audio_data is None or len(audio_data) == 0:
             return
-        self._time_data = audio_data.tolist()
+        # Храним как np.ndarray вместо list — быстрее для set_data
+        # copy=True обязателен — sounddevice может переиспользовать буфер
+        self._time_data = audio_data.astype(np.float64, copy=True)
         self._rms_value = float(np.sqrt(
-            np.mean(np.square(audio_data.astype(np.float64)))
+            np.mean(np.square(self._time_data))
         ))
 
     def _update_spectrum(
@@ -229,25 +278,35 @@ class DTMFVisualizer:
             energies: Dict[str, float],
             detected_symbol: Optional[str],
     ) -> None:
-        """Обновить данные спектра и маркеры."""
-        self._spec_data = energies
+        """Обновить данные спектра и маркеры.
+
+        Заполняет предвычисленный self._spec_array напрямую,
+        без Python-цикла в _animate().
+        """
+        # Очищаем массив
+        self._spec_array.fill(0.0)
+        # Заполняем только те бины, где есть энергии
+        for freq_str, energy in energies.items():
+            try:
+                freq_val: float = float(freq_str)
+                idx: int = int(round(
+                    freq_val * self._config.chunk_size
+                    / self._config.sample_rate
+                ))
+                if 0 <= idx < len(self._spec_array):
+                    self._spec_array[idx] = energy
+            except (ValueError, TypeError):
+                continue
+        self._spec_data = energies  # сохраняем для отладки
+        self._detected_symbol = detected_symbol
 
     def _update_text(self) -> None:
-        """Обновить текстовые блоки на графике."""
-        symbol_text: str = (
-            f"Symbol: {self._detected_symbol}"
-            if self._detected_symbol else "Symbol: —"
-        )
-        if self._text_symbol:
-            self._text_symbol.set_text(symbol_text)
-            facecolor = "lightgreen" if self._detected_symbol else "lightyellow"
-            if self._text_symbol.get_bbox_patch():
-                self._text_symbol.get_bbox_patch().set_facecolor(facecolor)
+        """Обновить текстовые блоки на графике.
 
-        if self._text_rms:
-            self._text_rms.set_text(
-                f"RMS: {self._rms_value:.4f}\nState: {self._state_label}"
-            )
+        DEPRECATED: при blit=True текстовые блоки обновляются в _animate().
+        Оставлен для обратной совместимости.
+        """
+        pass
 
     # ------------------------------------------------------------------
     # Callback для FuncAnimation
@@ -260,55 +319,36 @@ class DTMFVisualizer:
             frame: Номер кадра.
 
         Returns:
-            Список обновлённых Artist'ов.
+            Список обновлённых Artist'ов (при blit=False игнорируется).
         """
         with self._lock:
-            # Обновляем осциллограмму
-            if self._line_osc and self._time_data:
+            # Оптимизация 4: используем предвычисленную ось
+            if self._line_osc is not None and len(self._time_data) > 0:
                 n: int = len(self._time_data)
-                t_axis: np.ndarray = np.arange(-n, 0, dtype=np.float64)
-                self._line_osc.set_data(t_axis, self._time_data)
+                self._line_osc.set_data(self._osc_t_axis[:n], self._time_data)
 
-            # Обновляем спектр — строим полный спектр из energies
+            # Обновляем спектр
             if self._line_spec and self._freq_axis is not None:
-                spec_values: np.ndarray = np.zeros(len(self._freq_axis))
-                for freq_str, energy in self._spec_data.items():
-                    try:
-                        freq_val: float = float(freq_str)
-                        idx: int = int(round(
-                            freq_val * self._config.chunk_size
-                            / self._config.sample_rate
-                        ))
-                        if 0 <= idx < len(spec_values):
-                            spec_values[idx] = energy
-                    except (ValueError, TypeError):
-                        continue
-                self._line_spec.set_data(self._freq_axis, spec_values)
+                self._line_spec.set_data(self._freq_axis, self._spec_array)
 
             # Обновляем маркеры на частотах обнаруженного символа
-            if (
-                    self._detected_symbol
-                    and self._config.symbols
-            ):
-                low_freq: int = 0
-                high_freq: int = 0
-                for (low, high), sym in self._config.symbols.items():
-                    if sym == self._detected_symbol:
-                        low_freq = low
-                        high_freq = high
-                        break
+            if self._marker_low and self._detected_low_freq > 0:
+                self._marker_low.set_data([self._detected_low_freq], [0.0])
+            if self._marker_high and self._detected_high_freq > 0:
+                self._marker_high.set_data([self._detected_high_freq], [0.0])
 
-                if self._marker_low and low_freq > 0:
-                    self._marker_low.set_data([low_freq], [0.0])
-                if self._marker_high and high_freq > 0:
-                    self._marker_high.set_data([high_freq], [0.0])
+            # Обновляем текстовые блоки
+            if self._text_symbol:
+                self._text_symbol.set_text(self._text_symbol_text)
+                if self._text_symbol.get_bbox_patch():
+                    facecolor = "lightgreen" if self._detected_symbol else "lightyellow"
+                    self._text_symbol.get_bbox_patch().set_facecolor(facecolor)
 
-        return (
-            self._line_osc or [],
-            self._line_spec or [],
-            self._marker_low or [],
-            self._marker_high or [],
-        )
+            if self._text_rms:
+                self._text_rms.set_text(self._text_rms_text)
+
+        # При blit=False возвращаемый список игнорируется matplotlib
+        return ()
 
     # ------------------------------------------------------------------
     # Управление жизненным циклом
@@ -326,12 +366,13 @@ class DTMFVisualizer:
             self._fig,
             self._animate,
             interval=50,
-            blit=False,
+            blit=False,  # blit=True вызывает AttributeError на TkAgg (matplotlib bug)
             cache_frame_data=False,
             save_count=0,
         )
 
-        # Включаем интерактивный режим и показываем окно
+        # FuncAnimation сам обрабатывает интерактивный режим.
+        # plt.ion() НУЖЕН для корректной работы с TkAgg/Qt5Agg backend.
         plt.ion()
         self._fig.show()
         logger.info("Visualizer started")
