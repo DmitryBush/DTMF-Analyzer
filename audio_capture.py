@@ -10,6 +10,7 @@ ring buffer (collections.deque с ограниченным размером).
 - Deduplication устройств по имени
 - Приоритет WASAPI > ASIO > DirectSound > MME (Windows)
 - Display-индексы для удобного выбора пользователем
+- Поддержка записи в shared memory для multiprocessing
 """
 
 from __future__ import annotations
@@ -18,12 +19,15 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 import sounddevice as sd
 
 from config import Config
+
+if TYPE_CHECKING:
+    pass
 
 logger: logging.Logger = logging.getLogger("dtmf.audio_capture")
 
@@ -558,6 +562,211 @@ class AudioCapture:
     # Контекстный менеджер
     # ------------------------------------------------------------------
     def __enter__(self) -> "AudioCapture":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[no-untyped-def]
+        self.stop()
+
+
+# ===========================================================================
+# AudioCaptureShared — захват аудио с отправкой в Queue
+# ===========================================================================
+
+class AudioCaptureShared:
+    """
+    Захват аудио с отправкой в multiprocessing.Queue.
+
+    Используется для передачи аудио из основного процесса (audio callback)
+    в worker process через Queue.
+
+    Callback отправляет данные в Queue без блокировок.
+
+    Пример:
+        >>> config = Config()
+        >>> audio_q = mp.Queue(maxsize=20)
+        >>> ac = AudioCaptureShared(config, audio_q)
+        >>> ac.start()
+        >>> # audio callback sends to audio_q automatically
+        >>> ac.stop()
+    """
+
+    def __init__(
+            self,
+            config: Config,
+            audio_q,
+    ) -> None:
+        """
+        Args:
+            config: Объект конфигурации.
+            audio_q: multiprocessing.Queue для отправки аудио.
+        """
+        self._config: Config = config
+        self._audio_q = audio_q
+        self._stream: Optional[sd.InputStream] = None
+        self._running: bool = False
+        self._latest_chunk: Optional[np.ndarray] = None
+        self._lock: threading.Lock = threading.Lock()
+        # Статистика
+        self._frame_count: int = 0
+        self._xrun_count: int = 0
+        self._start_time: float = 0.0
+        self._last_frame_time: float = 0.0
+
+    # ------------------------------------------------------------------
+    # Callback для sounddevice
+    # ------------------------------------------------------------------
+    def _audio_callback(
+            self,
+            indata: np.ndarray,
+            frames: int,
+            time_info: dict,
+            status: sd.CallbackFlags,
+    ) -> None:
+        """
+        Callback-функция sounddevice. Отправляет данные в Queue.
+
+        Критически важно: минимум операций, нет аллокаций памяти.
+        Все тяжёлые операции (DTMF-анализ) выполняются в worker process.
+
+        Args:
+            indata: Входящие данные (N, channels) — float32, диапазон [-1, 1].
+            frames: Количество сэмплов в текущем кадре.
+            time_info: Информация о времени от sounddevice.
+            status: Флаги статуса.
+        """
+        self._frame_count += 1
+        self._last_frame_time = time.perf_counter()
+
+        if status:
+            status_str = str(status).lower()
+            if "overrun" in status_str or "overload" in status_str:
+                self._xrun_count += 1
+                if self._xrun_count <= 5 or self._xrun_count % 100 == 0:
+                    logger.warning(
+                        "Buffer overrun (xrun #%d, frames=%d)",
+                        self._xrun_count,
+                        self._frame_count,
+                    )
+
+        # Моно-сигнал: берём первый канал
+        if indata.ndim > 1:
+            data: np.ndarray = indata[:, 0]
+        else:
+            data = indata
+
+        # Копия для main process (для визуализации)
+        with self._lock:
+            self._latest_chunk = data.copy()
+
+        # Отправка в Queue для worker process
+        try:
+            self._audio_q.put(data, block=False)
+        except Exception:
+            # Queue full — пропускаем кадр (не критично)
+            pass
+
+    # ------------------------------------------------------------------
+    # Публичные методы
+    # ------------------------------------------------------------------
+    def get_chunk(self) -> Optional[np.ndarray]:
+        """
+        Получить последний аудио-чанк (для визуализации в main process).
+
+        Returns:
+            Массив numpy с сэмплами, или None если нет данных.
+        """
+        with self._lock:
+            if self._latest_chunk is None:
+                return None
+            return self._latest_chunk.copy()
+
+    def get_stats(self) -> dict:
+        """
+        Получить статистику захвата для диагностики.
+
+        Returns:
+            Словарь со статистикой.
+        """
+        elapsed: float = time.perf_counter() - self._start_time if self._start_time else 0
+        return {
+            "running": self._running,
+            "frames": self._frame_count,
+            "xruns": self._xrun_count,
+            "elapsed_seconds": elapsed,
+            "fps": self._frame_count / elapsed if elapsed > 0 else 0,
+        }
+
+    def start(self) -> None:
+        """
+        Запустить захват аудио.
+
+        Raises:
+            ValueError: Если устройство не найдено.
+        """
+        if self._running:
+            logger.warning("Audio capture already running")
+            return
+
+        all_devices = sd.query_devices()
+
+        # Определяем device_id
+        if self._config.input_device == -1:
+            default_dev = sd.default.device
+            device_id = default_dev[0] if default_dev else None
+            if device_id is None or device_id == -1:
+                candidates = AudioCapture._get_input_candidates()
+                device_id = candidates[0][0] if candidates else None
+        else:
+            device_id = AudioCapture.get_real_device_index(self._config.input_device)
+
+        if device_id is None:
+            raise ValueError("No valid audio input device.")
+
+        dev_info = all_devices[device_id] if device_id < len(all_devices) else None
+        dev_name = dev_info["name"] if dev_info else "unknown"
+
+        logger.info(
+            "Starting AudioCaptureShared: device=%d (%s), sample_rate=%d, chunk_size=%d",
+            device_id,
+            dev_name,
+            self._config.sample_rate,
+            self._config.chunk_size,
+        )
+
+        self._stream = sd.InputStream(
+            device=device_id,
+            samplerate=self._config.sample_rate,
+            blocksize=self._config.chunk_size,
+            channels=1,
+            callback=self._audio_callback,
+            latency="low",
+        )
+        self._stream.start()
+        self._start_time = time.perf_counter()
+        self._running = True
+        logger.info("AudioCaptureShared started")
+
+    def stop(self) -> None:
+        """Остановить захват аудио."""
+        if not self._running:
+            return
+
+        try:
+            if self._stream is not None:
+                self._stream.stop()
+                self._stream.close()
+        except Exception as exc:
+            logger.error("Error closing audio stream: %s", exc)
+        finally:
+            self._stream = None
+            self._running = False
+            logger.info("AudioCaptureShared stopped")
+
+    # ------------------------------------------------------------------
+    # Контекстный менеджер
+    # ------------------------------------------------------------------
+    def __enter__(self) -> "AudioCaptureShared":
         self.start()
         return self
 

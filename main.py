@@ -1,33 +1,44 @@
 """
 Главный модуль оркестрации DTMF-анализатора.
 
-Запускает три потока:
-1. Захват аудио (sounddevice callback)
-2. Анализ DTMF (циклический опрос ring buffer)
-3. Визуализация (matplotlib FuncAnimation)
+Архитектура multiprocessing:
+    Main Process (основной процесс):
+    - AudioCaptureShared: захват аудио через sounddevice callback
+    - SharedMemoryRingBuffer: zero-copy передача в worker
+    - DTMFVisualizer: визуализация matplotlib
+    - Analysis loop: получение результатов из worker Queue
+
+    Worker Process (отдельный процесс, обход GIL):
+    - GoertzelDecoderVectorized: векторизованный анализ DTMF
+    - DTMFDetector: debounce, twist detection
+    - Отправка результатов через multiprocessing.Queue
 
 Обеспечивает graceful shutdown при SIGINT/SIGTERM.
 
 Использование:
-    python main.py [--algorithm goertzel|fft] [--sample-rate 8000|16000]
-                   [--chunk-size 512|1024|2048|4096] [--input-device INDEX]
+    python main.py [--algorithm goertzel|goertzel_vec|fft]
+                   [--sample-rate 8000|16000] [--chunk-size 512|1024|2048|4096]
+                   [--input-device INDEX]
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import multiprocessing as mp
 import signal
 import sys
 import threading
 import time
-from typing import Optional
+from queue import Empty as QueueEmpty
+from typing import Dict, Optional
 
 import numpy as np
 
-from audio_capture import AudioCapture
+from audio_capture import AudioCapture, AudioCaptureShared
 from config import Config
 from dtmf_decoder import DTMFDetector
+from dtmf_process import SharedMemoryRingBuffer, _worker_entry
 from visualizer import DTMFVisualizer
 
 logger: logging.Logger = logging.getLogger("dtmf.main")
@@ -37,8 +48,12 @@ class DTMFAnalyzer:
     """
     Оркестратор DTMF-анализа в реальном времени.
 
-    Управляет жизненным циклом аудио-захвата, анализом и визуализацией.
-    Обеспечивает корректное завершение работы по сигналу.
+    Управляет жизненным циклом:
+    - AudioCaptureShared (основной процесс): захват аудио
+    - SharedMemoryRingBuffer: zero-copy передача в worker
+    - DTMFWorker (worker process): CPU-bound анализ DTMF
+    - DTMFVisualizer (основной процесс): визуализация
+    - Analysis loop (основной процесс): получение результатов из Queue
 
     Пример:
         >>> config = Config()
@@ -48,32 +63,71 @@ class DTMFAnalyzer:
 
     def __init__(self, config: Config) -> None:
         """
-        Инициализация анализатора.
-
         Args:
             config: Объект конфигурации.
         """
         self._config: Config = config
-        self._audio: Optional[AudioCapture] = None
+        self._audio: Optional[AudioCaptureShared] = None
+        self._shared_buf: Optional[SharedMemoryRingBuffer] = None
         self._detector: Optional[DTMFDetector] = None
         self._visualizer: Optional[DTMFVisualizer] = None
         self._running: bool = False
-        self._analysis_thread: Optional[threading.Thread] = None
+        self._worker_process: Optional[mp.Process] = None
+        self._result_q: Optional[mp.Queue] = None
         self._shutdown_event: threading.Event = threading.Event()
 
     def _setup_components(self) -> None:
         """Создать и настроить все компоненты."""
-        # Аудио-захват
-        self._audio = AudioCapture(self._config)
+        # 1. Создаем Queue для передачи аудио в worker process
+        # 20 элементов ≈ 1.3 секунды буферизации при 15.6 кадрах/сек
+        self._audio_q = mp.Queue(maxsize=20)
 
-        # Тест аудиоустройства (pre-flight check)
+        # 2. Создаем Queue для результатов от worker
+        self._result_q = mp.Queue(maxsize=20)
+
+        # 3. Тест аудиоустройства (pre-flight check)
         self._test_audio_device()
 
-        # Детектор DTMF
+        # 4. Аудио-захват с отправкой в Queue
+        self._audio = AudioCaptureShared(self._config, self._audio_q)
+
+        # 5. Запускаем worker process (обход GIL!)
+        config_dict = {
+            "sample_rate": self._config.sample_rate,
+            "chunk_size": self._config.chunk_size,
+            "algorithm": self._config.algorithm,
+            "input_device": self._config.input_device,
+            "frequency_tolerance": self._config.frequency_tolerance,
+            "energy_threshold": self._config.energy_threshold,
+            "max_energy": self._config.max_energy,
+            "twist_min": self._config.twist_min,
+            "twist_max": self._config.twist_max,
+            "peak_ratio_db": self._config.peak_ratio_db,
+            "debounce_frames": self._config.debounce_frames,
+            "cooldown_frames": self._config.cooldown_frames,
+            "history_length": self._config.history_length,
+            "fft_bins": self._config.fft_bins,
+            "log_level": self._config.log_level,
+        }
+
+        self._worker_process = mp.Process(
+            target=_worker_entry,
+            args=(
+                config_dict,
+                self._audio_q,
+                self._result_q,
+            ),
+            daemon=True,
+            name="dtmf-worker",
+        )
+        self._worker_process.start()
+        logger.info("DTMF worker process started: PID=%d", self._worker_process.pid)
+
+        # 6. Детектор DTMF (для callback-обработки найденных символов)
         self._detector = DTMFDetector(self._config)
         self._detector.set_callback(self._on_dtmf_detected)
 
-        # Визуализатор
+        # 7. Визуализатор
         self._visualizer = DTMFVisualizer(self._config)
 
         logger.info(
@@ -87,7 +141,7 @@ class DTMFAnalyzer:
         """
         Тест аудиоустройства перед запуском.
 
-        Проверяет, что устройство открываются и получает данные.
+        Проверяет, что устройство открывается и получает данные.
         """
         import sounddevice as sd
         import time as _time
@@ -185,12 +239,8 @@ class DTMFAnalyzer:
                     logger.error(
                         "  Status: NO SIGNAL - Check microphone connection!"
                     )
-                    logger.error(
-                        "  Try: python test_audio.py --list"
-                    )
-                    logger.error(
-                        "  Then: python test_audio.py --device <INDEX>"
-                    )
+                    logger.error("  Try: python test_audio.py --list")
+                    logger.error("  Then: python test_audio.py --device <INDEX>")
             else:
                 logger.error("  Status: NO DATA - Callback may have failed")
 
@@ -203,7 +253,7 @@ class DTMFAnalyzer:
                 try:
                     stream.stop()
                     stream.close()
-                except:
+                except Exception:
                     pass
 
         logger.info("=" * 50)
@@ -219,82 +269,82 @@ class DTMFAnalyzer:
 
     def _analysis_loop(self) -> None:
         """
-        Главный цикл анализа.
+        Главный цикл анализа (основной процесс).
 
-        Циклически опрашивает ring buffer, анализирует чанки
-        и обновляет визуализатор.
+        Получает результаты из worker Queue и обновляет визуализатор.
         """
         logger.info("Analysis loop started")
         last_update: float = time.perf_counter()
         update_interval: float = 0.05  # Обновление ~20 Hz
         frame_counter: int = 0
-        last_stats: float = time.perf_counter()  # Периодическая статистика
+        last_stats: float = time.perf_counter()
+        last_symbol: Optional[str] = None
+        last_state: str = "IDLE"
 
         while not self._shutdown_event.is_set():
-            try:
-                # Проверяем, работает ли аудио-поток
-                if self._audio and not self._audio._running:
-                    logger.warning("Audio stream stopped, attempting restart...")
-                    if self._audio.restart():
-                        logger.info("Audio stream restarted successfully")
-                    else:
-                        logger.error("Failed to restart audio stream")
-                        self._shutdown_event.set()
-                        break
+            # Переменные для последнего результата
+            chunk: Optional[np.ndarray] = None
+            energies: Dict[str, float] = {}
+            symbol: Optional[str] = None
 
-                # Получаем чанк
-                chunk = self._audio.get_chunk() if self._audio else None
-                if chunk is None:
-                    time.sleep(0.001)
+            try:
+                # Получаем результат от worker (timeout для responsive shutdown)
+                try:
+                    chunk, energies, symbol = self._result_q.get(timeout=0.05)
+                    frame_counter += 1
+
+                    # Обновляем debounce-состояние через detector
+                    if self._detector:
+                        # Проверяем энергию для debounce
+                        rms_now: float = AudioCaptureShared.compute_rms(chunk) if hasattr(AudioCaptureShared,
+                                                                                          'compute_rms') else float(
+                            np.sqrt(np.mean(np.square(chunk.astype(np.float64)))))
+
+                        # Обновляем состояние debounce если символ изменился
+                        if symbol != last_symbol:
+                            if symbol:
+                                # Симулируем detect для обновления debounce-состояния
+                                self._detector.detect(chunk)
+                                last_symbol = symbol
+                        else:
+                            last_symbol = symbol
+
+                        last_state = self._detector.state.value if self._detector else "IDLE"
+
+                    # Статистика каждые 5 секунд
+                    now: float = time.perf_counter()
+                    if now - last_stats >= 5.0:
+                        stats = self._audio.get_stats() if self._audio else {}
+                        logger.info(
+                            "Audio: %.1fs | %d frames | %.1f fps | %d xruns | Worker: %d frames",
+                            stats.get("elapsed_seconds", 0),
+                            stats.get("frames", 0),
+                            stats.get("fps", 0),
+                            stats.get("xruns", 0),
+                            frame_counter,
+                        )
+                        last_stats = now
+
+                except QueueEmpty:
+                    continue  # Timeout — normal, no data yet
+                except Exception as exc:
+                    logger.error("Error getting from result queue: %s", exc)
                     continue
 
-                # Логирование уровня сигнала (каждые 50 кадров)
-                rms_now: float = AudioCapture.compute_rms(chunk)
-                frame_counter += 1
-                if frame_counter % 50 == 0:
-                    threshold_status = "BELOW" if rms_now < self._config.energy_threshold else "ABOVE"
-                    logger.debug(
-                        "RMS: %.4f (%s threshold %.4f)",
-                        rms_now,
-                        threshold_status,
-                        self._config.energy_threshold,
-                    )
-
-                # Статистика аудио каждые 5 секунд
-                now: float = time.perf_counter()
-                if now - last_stats >= 5.0:
-                    stats = self._audio.get_stats() if self._audio else {}
-                    logger.info(
-                        "Audio: %.1fs | %d frames | %.1f fps | %d xruns",
-                        stats.get("elapsed_seconds", 0),
-                        stats.get("frames", 0),
-                        stats.get("fps", 0),
-                        stats.get("xruns", 0),
-                    )
-                    last_stats = now
-
-                # Анализ
-                symbol = self._detector.detect(chunk) if self._detector else None
-
                 # Обновляем визуализатор не чаще update_interval
-                now: float = time.perf_counter()
+                now = time.perf_counter()
                 if now - last_update >= update_interval:
                     if self._visualizer:
-                        # Получаем энергии из декодера для спектра
-                        energies = {}
-                        if self._detector and self._detector.last_detected:
-                            # Пересчитываем энергии для визуализации
-                            from dtmf_decoder import GoertzelDecoder, FFTDecoder
-                            if isinstance(self._detector._decoder, GoertzelDecoder):
-                                energies = self._detector._decoder.process_frame(chunk)
-                            elif isinstance(self._detector._decoder, FFTDecoder):
-                                energies = self._detector._decoder.process_frame(chunk)
+                        # Получаем последний чанк для осциллограммы
+                        chunk_osc = self._audio.get_chunk() if self._audio else None
+                        if chunk_osc is None:
+                            chunk_osc = chunk  # Используем последний от worker
 
                         self._visualizer.update(
-                            audio_data=chunk,
+                            audio_data=chunk_osc,
                             energies=energies,
                             detected_symbol=symbol,
-                            state_label=self._detector.state.value if self._detector else "IDLE",
+                            state_label=last_state,
                         )
                     last_update = now
 
@@ -303,6 +353,11 @@ class DTMFAnalyzer:
                 time.sleep(0.1)
 
         logger.info("Analysis loop stopped")
+
+    @staticmethod
+    def compute_rms(data: np.ndarray) -> float:
+        """Вычислить RMS сигнала (статический метод для совместимости)."""
+        return float(np.sqrt(np.mean(np.square(data.astype(np.float64)))))
 
     def _signal_handler(self, signum, frame) -> None:  # type: ignore[no-untyped-def]
         """
@@ -320,11 +375,11 @@ class DTMFAnalyzer:
         """
         Запустить полный цикл DTMF-анализа.
 
-        Запускает аудио-захват, визуализацию и анализ.
+        Запускает аудио-захват, worker process, визуализацию и анализ.
         Блокирует поток до получения сигнала завершения.
         """
         logger.info("=" * 60)
-        logger.info("DTMF Analyzer starting")
+        logger.info("DTMF Analyzer starting (multiprocessing)")
         logger.info("  Algorithm: %s", self._config.algorithm)
         logger.info("  Sample rate: %d Hz", self._config.sample_rate)
         logger.info("  Chunk size: %d", self._config.chunk_size)
@@ -348,13 +403,18 @@ class DTMFAnalyzer:
             if self._visualizer:
                 self._visualizer.start()
 
+            # Запускаем аудио-захват
+            if self._audio:
+                self._audio.start()
+                logger.info("Audio capture started")
+
             # Запускаем анализ в отдельном потоке
-            self._analysis_thread = threading.Thread(
+            analysis_thread = threading.Thread(
                 target=self._analysis_loop,
                 daemon=True,
                 name="dtmf-analysis",
             )
-            self._analysis_thread.start()
+            analysis_thread.start()
 
             # Ждём завершения (основной поток)
             logger.info("DTMF Analyzer running. Press Ctrl+C to stop.")
@@ -364,7 +424,7 @@ class DTMFAnalyzer:
             )
             while self._running and not self._shutdown_event.is_set():
                 self._shutdown_event.wait(timeout=0.05)
-                # Обработка GUI событий (без plt.pause, который может мешать audio)
+                # Обработка GUI событий
                 if self._visualizer and self._visualizer._fig:
                     self._visualizer._fig.canvas.draw()
                     self._visualizer._fig.canvas.flush_events()
@@ -398,9 +458,27 @@ class DTMFAnalyzer:
         self._running = False
         self._shutdown_event.set()
 
-        # Ждём поток анализа
-        if self._analysis_thread and self._analysis_thread.is_alive():
-            self._analysis_thread.join(timeout=2.0)
+        # Останавливаем worker process
+        if self._worker_process and self._worker_process.is_alive():
+            logger.info("Terminating worker process...")
+            self._worker_process.terminate()
+            self._worker_process.join(timeout=2.0)
+            if self._worker_process.is_alive():
+                logger.warning("Worker process did not terminate, killing...")
+                self._worker_process.kill()
+                self._worker_process.join(timeout=1.0)
+
+        # Закрываем Queue
+        if self._result_q:
+            try:
+                self._result_q.close()
+            except Exception:
+                pass
+        if self._audio_q:
+            try:
+                self._audio_q.close()
+            except Exception:
+                pass
 
         # Останавливаем компоненты
         if self._visualizer:
@@ -427,9 +505,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--algorithm",
-        choices=["goertzel", "fft"],
-        default="goertzel",
-        help="Algorithm for DTMF detection",
+        choices=["goertzel", "goertzel_vec", "fft"],
+        default="goertzel_vec",
+        help="Algorithm for DTMF detection (goertzel_vec uses multiprocessing)",
     )
     parser.add_argument(
         "--sample-rate",

@@ -28,10 +28,10 @@ DTMF_LOW_FREQS: List[int] = [697, 770, 852, 941]
 DTMF_HIGH_FREQS: List[int] = [1209, 1336, 1477, 1633]
 
 DTMF_SYMBOLS: Dict[Tuple[int, int], str] = {
-    (697, 1209): "1", (697, 1336): "2", (697, 1477): "3", (697, 1633): "A",
-    (770, 1209): "4", (770, 1336): "5", (770, 1477): "6", (770, 1633): "B",
-    (852, 1209): "7", (852, 1336): "8", (852, 1477): "9", (852, 1633): "C",
-    (941, 1209): "*", (941, 1336): "0", (941, 1477): "#", (941, 1633): "D",
+    (697, 1209): "1", (697, 1336): "2", (697, 1477): "3",
+    (770, 1209): "4", (770, 1336): "5", (770, 1477): "6",
+    (852, 1209): "7", (852, 1336): "8", (852, 1477): "9",
+    (941, 1209): "*", (941, 1336): "0", (941, 1477): "#"
 }
 
 
@@ -67,7 +67,7 @@ class Config:
     """Допуск ±15 Гц от целевой частоты DTMF для компенсации jitter."""
 
     # --- Пороги энергии ---
-    energy_threshold: float = 0.5
+    energy_threshold: float = 0.01
     """Порог RMS для отсечения тишины / фонового шума.
     Типичные микрофоны дают RMS 0.01–0.1 при разговоре.
     0.5 отсекает тишину и слабый фоновый шум."""
@@ -109,8 +109,10 @@ class Config:
             raise ValueError(f"sample_rate must be 8000 or 16000, got {self.sample_rate}")
         if not (512 <= self.chunk_size <= 4096):
             raise ValueError(f"chunk_size must be 512-4096, got {self.chunk_size}")
-        if self.algorithm not in ("goertzel", "fft"):
-            raise ValueError(f"algorithm must be 'goertzel' or 'fft', got {self.algorithm}")
+        if self.algorithm not in ("goertzel", "goertzel_vec", "fft"):
+            raise ValueError(
+                f"algorithm must be 'goertzel', 'goertzel_vec' or 'fft', got {self.algorithm}"
+            )
         if self.frequency_tolerance < 0:
             raise ValueError("frequency_tolerance must be non-negative")
         if self.energy_threshold < 0:
