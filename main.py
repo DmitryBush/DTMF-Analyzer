@@ -248,17 +248,8 @@ class DTMFAnalyzer:
                     time.sleep(0.001)
                     continue
 
-                # Логирование уровня сигнала (каждые 50 кадров)
-                rms_now: float = AudioCapture.compute_rms(chunk)
+                # RMS уже вычисляется в detect() — не пересчитываем
                 frame_counter += 1
-                if frame_counter % 50 == 0:
-                    threshold_status = "BELOW" if rms_now < self._config.energy_threshold else "ABOVE"
-                    logger.debug(
-                        "RMS: %.4f (%s threshold %.4f)",
-                        rms_now,
-                        threshold_status,
-                        self._config.energy_threshold,
-                    )
 
                 # Статистика аудио каждые 5 секунд
                 now: float = time.perf_counter()
@@ -273,22 +264,15 @@ class DTMFAnalyzer:
                     )
                     last_stats = now
 
-                # Анализ
+                # Анализ — detect() возвращает symbol, RMS в last_rms
                 symbol = self._detector.detect(chunk) if self._detector else None
 
                 # Обновляем визуализатор не чаще update_interval
                 now: float = time.perf_counter()
                 if now - last_update >= update_interval:
                     if self._visualizer:
-                        # Получаем энергии из декодера для спектра
-                        energies = {}
-                        if self._detector and self._detector.last_detected:
-                            # Пересчитываем энергии для визуализации
-                            from dtmf_decoder import GoertzelDecoder, FFTDecoder
-                            if isinstance(self._detector._decoder, GoertzelDecoder):
-                                energies = self._detector._decoder.process_frame(chunk)
-                            elif isinstance(self._detector._decoder, FFTDecoder):
-                                energies = self._detector._decoder.process_frame(chunk)
+                        # energies уже вычислены в detect() — берём из кэша
+                        energies = self._detector.last_energies if self._detector else {}
 
                         self._visualizer.update(
                             audio_data=chunk,
@@ -299,7 +283,8 @@ class DTMFAnalyzer:
                     last_update = now
 
             except Exception as exc:
-                logger.error("Error in analysis loop: %s", exc, exc_info=True)
+                # exc_info=True на каждом кадре — огромный overhead
+                logger.error("Error in analysis loop: %s", exc)
                 time.sleep(0.1)
 
         logger.info("Analysis loop stopped")

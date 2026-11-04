@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Dict, List, Tuple
 
 # ---------------------------------------------------------------------------
@@ -67,7 +68,7 @@ class Config:
     """Допуск ±15 Гц от целевой частоты DTMF для компенсации jitter."""
 
     # --- Пороги энергии ---
-    energy_threshold: float = 0.5
+    energy_threshold: float = 0.1
     """Порог RMS для отсечения тишины / фонового шума.
     Типичные микрофоны дают RMS 0.01–0.1 при разговоре.
     0.5 отсекает тишину и слабый фоновый шум."""
@@ -118,12 +119,13 @@ class Config:
         if self.max_energy <= 0:
             raise ValueError("max_energy must be positive")
 
-    @property
+    @cached_property
     def goertzel_k(self) -> Dict[str, int]:
         """
         Вычисляет индексы k для алгоритма Гёрцеля для всех 16 целевых частот.
 
         k = round(f_target * N / f_sample), где N = chunk_size.
+        Кэшируется на весь срок жизни Config — не пересчитывается.
         """
         N: int = self.chunk_size
         fs: int = self.sample_rate
