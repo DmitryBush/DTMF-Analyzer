@@ -1,22 +1,21 @@
 """
 Ядро детектирования DTMF-сигналов.
 
-Реализует два алгоритма:
-1. Алгоритм Гёрцеля — вычислительно эффективный, O(N) для 16 частот.
-   Оптимизирован с Numba JIT для C-скорости.
-2. БПФ (numpy.fft) — более точный, O(N log N), с оконной функцией.
-   Оптимизирован векторизацией через np.searchsorted.
+Алгоритмы:
+  1. Гёрцель — O(N×F), F=16. Numba JIT при наличии, иначе векторный NumPy.
+  2. БПФ — O(N log N), np.fft.rfft + оконная функция Ханна.
 
-Также содержит класс DTMFDetector для маппинга энергий в символы
-с debounce и twist detection.
+Оптимизации для real-time:
+  - Предвычисленные массивы коэффициентов (без словарей в горячем пути)
+  - Минимум аллокаций: переиспользование буферов
+  - Векторизованный fallback Гёрцеля
 """
-
 from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 
@@ -26,38 +25,27 @@ from config import Config
 logger: logging.Logger = logging.getLogger("dtmf.decoder")
 
 # ---------------------------------------------------------------------------
-# Numba JIT — оптимизированный параллельный Гёрцель
+# Numba JIT — параллельный Гёрцель
 # ---------------------------------------------------------------------------
 try:
     from numba import njit, prange
-
     _NUMBA_AVAILABLE: bool = True
 
 
-    @njit(parallel=True, cache=True)
+    @njit(parallel=True, cache=True, fastmath=True)
     def _goertzel_parallel(
             data: np.ndarray,
             coeffs: np.ndarray,
     ) -> np.ndarray:
-        """Параллельное вычисление энергий Гёрцеля для всех 16 частот.
-
-        Args:
-            data: Массив сэмплов (float64, shape=(N,)).
-            coeffs: Коэффициенты Гёрцеля (float64, shape=(F,)), F=16.
-
-        Returns:
-            Массив энергий (float64, shape=(F,)).
-        """
         n = len(data)
         f = len(coeffs)
         energies = np.empty(f, dtype=np.float64)
-        for i in prange(f):  # ← параллельно по частотам
+        for i in prange(f):
             s_prev2 = 0.0
             s_prev1 = 0.0
             coeff = coeffs[i]
-            for j in range(n):  # ← C-скорость через JIT
-                s = data[j]
-                s_curr = s + coeff * s_prev1 - s_prev2
+            for j in range(n):
+                s_curr = data[j] + coeff * s_prev1 - s_prev2
                 s_prev2 = s_prev1
                 s_prev1 = s_curr
             energies[i] = s_prev1 * s_prev1 + s_prev2 * s_prev2 - coeff * s_prev1 * s_prev2
@@ -72,219 +60,117 @@ except ImportError:
 # Базовый класс декодера
 # ---------------------------------------------------------------------------
 class BaseDecoder(ABC):
-    """Абстрактный базовый класс для DTMF-декодеров."""
-
     @abstractmethod
-    def process_frame(self, data: np.ndarray) -> Dict[str, float]:
+    def process_frame(self, data: np.ndarray) -> np.ndarray:
         """
-        Обработать аудио-фрейм и вернуть энергии для всех 16 частот DTMF.
-
-        Args:
-            data: Массив сэмплов (mono, float64).
+        Обработать фрейм и вернуть энергии для 8 частот DTMF.
 
         Returns:
-            Словарь {частота_строка: энергия}.
+            Массив энергий (8,), порядок = config.all_dtmf_freqs.
         """
 
 
 # ---------------------------------------------------------------------------
-# Алгоритм Гёрцеля — Numba JIT
+# Гёрцель
 # ---------------------------------------------------------------------------
 class GoertzelDecoder(BaseDecoder):
     """
-    Декодер DTMF на основе алгоритма Гёрцеля.
-
-    Оптимизирован с Numba JIT (@njit(parallel=True)) для C-скорости.
-    При наличии numba — в 10-50 раз быстрее чистого Python.
-    Fallback на vectorized NumPy при отсутствии numba.
-
-    Сложность: O(N × F), где F=16 — количество целевых частот.
-
-    Пример:
-        >>> config = Config()
-        >>> decoder = GoertzelDecoder(config)
-        >>> energies = decoder.process_frame(audio_data)
+    Декодер на алгоритме Гёрцеля.
+    Numba JIT при наличии, иначе векторизованный NumPy fallback.
     """
 
     def __init__(self, config: Config) -> None:
-        """
-        Args:
-            config: Объект конфигурации.
-        """
-        self._config: Config = config
         self._N: int = config.chunk_size
         self._fs: int = config.sample_rate
         self._all_freqs: List[int] = config.all_dtmf_freqs
         self._n_freqs: int = len(self._all_freqs)
 
-        # Предвычисляем коэффициенты как numpy-массив (для Numba)
-        self._coeffs_arr: np.ndarray = np.zeros(self._n_freqs, dtype=np.float64)
-        self._freq_keys: List[str] = []
+        # Предвычисление коэффициентов
+        self._coeffs_arr = np.zeros(self._n_freqs, dtype=np.float64)
         for i, freq in enumerate(self._all_freqs):
-            key: str = str(freq)
-            self._freq_keys.append(key)
-            k: int = round(freq * self._N / self._fs)
-            omega: float = 2.0 * np.pi * k / self._N
+            k = round(freq * self._N / self._fs)
+            omega = 2.0 * np.pi * k / self._N
             self._coeffs_arr[i] = 2.0 * np.cos(omega)
 
-        # Флаг: используем Numba или fallback
         self._use_numba: bool = _NUMBA_AVAILABLE and _goertzel_parallel is not None
+
+        # Для векторизованного fallback: precompute
+        if not self._use_numba:
+            # Матрица (F, N) для векторного Гёрцеля
+            self._cos_matrix = np.cos(
+                2.0 * np.pi * np.outer(
+                    np.array([round(f * self._N / self._fs) for f in self._all_freqs], dtype=np.float64),
+                    np.arange(self._N, dtype=np.float64) / self._N,
+                )
+            )  # shape: (F, N)
+            self._sin_matrix = np.sin(
+                2.0 * np.pi * np.outer(
+                    np.array([round(f * self._N / self._fs) for f in self._all_freqs], dtype=np.float64),
+                    np.arange(self._N, dtype=np.float64) / self._N,
+                )
+            )
+
+        mode = "Numba JIT" if self._use_numba else "vectorized NumPy"
+        logger.info("GoertzelDecoder: %s", mode)
+
+    def process_frame(self, data: np.ndarray) -> np.ndarray:
+        data_f64 = np.ascontiguousarray(data, dtype=np.float64)
+
         if self._use_numba:
-            logger.info("GoertzelDecoder: using Numba JIT (parallel)")
-        else:
-            logger.info("GoertzelDecoder: Numba not available, using fallback")
+            return _goertzel_parallel(data_f64, self._coeffs_arr)
 
-    def process_frame(self, data: np.ndarray) -> Dict[str, float]:
-        """
-        Вычислить энергию Гёрцеля для всех 16 частот DTMF.
-
-        Args:
-            data: Массив сэмплов (mono).
-
-        Returns:
-            Словарь {frequency_str: energy}.
-        """
-        data_f64: np.ndarray = data.astype(np.float64)
-
-        if self._use_numba:
-            # Numba JIT — C-скорость
-            energies_arr = _goertzel_parallel(data_f64, self._coeffs_arr)
-        else:
-            # Fallback: vectorized NumPy (без циклов Python)
-            energies_arr = self._goertzel_numpy(data_f64, self._coeffs_arr)
-
-        # Маппинг в словарь
-        energies: Dict[str, float] = {}
-        for i, key in enumerate(self._freq_keys):
-            energies[key] = energies_arr[i]
-
-        return energies
-
-    @staticmethod
-    def _goertzel_numpy(
-            data: np.ndarray,
-            coeffs: np.ndarray,
-    ) -> np.ndarray:
-        """Fallback: vectorized Goertzel через NumPy convolution."""
-        n = len(data)
-        f = len(coeffs)
-        energies = np.empty(f, dtype=np.float64)
-
-        for i in range(f):
-            coeff = coeffs[i]
-            # Рекуррентная формула Гёрцеля, векторизованная через accumulate
-            # s[n] = coeff * s[n-1] - s[n-2] + x[n]
-            # Используем итеративный подход, но с NumPy массивами
-            s_prev2 = 0.0
-            s_prev1 = 0.0
-            # Векторизуем через scan-подобный подход
-            s = np.zeros(n + 2, dtype=np.float64)
-            s[0] = 0.0
-            s[1] = 0.0
-            for j in range(n):
-                s[j + 2] = coeff * s[j + 1] - s[j] + data[j]
-            s_prev1 = s[n + 1]
-            s_prev2 = s[n]
-            energies[i] = s_prev1 * s_prev1 + s_prev2 * s_prev2 - coeff * s_prev1 * s_prev2
-
-        return energies
+        # Векторизованный fallback через DFT-матрицу (один matmul)
+        real_part = self._cos_matrix @ data_f64
+        imag_part = self._sin_matrix @ data_f64
+        return real_part ** 2 + imag_part ** 2
 
 
 # ---------------------------------------------------------------------------
-# Алгоритм БПФ — векторизованный
+# БПФ
 # ---------------------------------------------------------------------------
 class FFTDecoder(BaseDecoder):
-    """
-    Декодер DTMF на основе быстрого преобразования Фурье.
-
-    Оптимизирован:
-    - np.searchsorted вместо np.argmin для бинарного поиска (O(log N) вместо O(N))
-    - Векторизованная квадратичная интерполяция на всех 8 частотах одновременно
-    - Предвычисление self._freq_indices и self._freq_bins в __init__
-    - np.hann вместо устаревшего np.hanning
-
-    Пример:
-        >>> config = Config()
-        >>> decoder = FFTDecoder(config)
-        >>> spectrum = decoder.process_frame(audio_data)
-    """
+    """Декодер на БПФ с оконной функцией Ханна."""
 
     def __init__(self, config: Config) -> None:
-        """
-        Args:
-            config: Объект конфигурации.
-        """
-        self._config: Config = config
         self._N: int = config.chunk_size
         self._fs: int = config.sample_rate
 
-        # Предвычисление: индексы бинов для всех 8 частот DTMF
-        self._freq_bins: np.ndarray = np.fft.rfftfreq(self._N, d=1.0 / self._fs)
-        target_freqs: np.ndarray = np.array(config.all_dtmf_freqs, dtype=np.float64)
-        # Находим ближайший бин для каждой целевой частоты
-        # searchsorted даёт индекс вставки, корректируем на ближайший бин
-        insert_idx = np.searchsorted(self._freq_bins, target_freqs)
-        # Корректировка: если вставка в начало, берём 1; если в конец, берём N-2
-        insert_idx = np.clip(insert_idx, 1, len(self._freq_bins) - 1)
-        # Для каждой частоты выбираем ближайший из insert_idx и insert_idx-1
-        # (searchsorted может вернуть индекс правого бина, а нужен ближайший)
-        self._freq_indices: np.ndarray = np.zeros(len(target_freqs), dtype=np.intp)
-        for i, tf in enumerate(target_freqs):
-            idx_right = insert_idx[i]
-            idx_left = idx_right - 1
-            # Выбираем бин, ближайший к целевой частоте
-            if idx_left >= 0 and abs(self._freq_bins[idx_left] - tf) < abs(self._freq_bins[idx_right] - tf):
-                self._freq_indices[i] = idx_left
-            else:
-                self._freq_indices[i] = idx_right
-        # Корректировка границ для интерполяции (нужны соседи)
-        self._freq_indices = np.clip(self._freq_indices, 1, len(self._freq_bins) - 2)
+        # Оконная функция — предвычислена
+        self._window: np.ndarray = np.hanning(self._N)
+        self._window_energy: float = float(np.sum(self._window ** 2))
+
+        # Индексы бинов для целевых частот
+        freq_bins = np.fft.rfftfreq(self._N, d=1.0 / self._fs)
+        target_freqs = np.array(config.all_dtmf_freqs, dtype=np.float64)
+        self._freq_indices = np.array([
+            int(np.argmin(np.abs(freq_bins - f))) for f in target_freqs
+        ], dtype=np.intp)
+
+        # Предвычисленный буфер (избегаем аллокаций)
+        self._buffer = np.empty(self._N, dtype=np.float64)
 
         logger.info("FFTDecoder: precomputed %d freq indices", len(self._freq_indices))
 
-    def process_frame(self, data: np.ndarray) -> Dict[str, float]:
-        """
-        Вычислить амплитуды на целевых частотах DTMF через БПФ.
+    def process_frame(self, data: np.ndarray) -> np.ndarray:
+        n = min(len(data), self._N)
 
-        Args:
-            data: Массив сэмплов (mono).
+        # Копируем в предвыделенный буфер
+        np.copyto(self._buffer[:n], data[:n], casting="unsafe")
+        if n < self._N:
+            self._buffer[n:] = 0.0
 
-        Returns:
-            Словарь {frequency_str: energy}.
-        """
-        data_f64: np.ndarray = data.astype(np.float64)
+        # Окно + БПФ
+        windowed = self._buffer * self._window
+        fft_result = np.fft.rfft(windowed)
+        magnitudes = (np.abs(fft_result) ** 2) / self._window_energy
 
-        # Применяем оконную функцию Ханна
-        # np.hann доступен в numpy >= 1.10, но в некоторых сборках только np.hanning
-        window: np.ndarray = np.hanning(len(data_f64))
-        windowed: np.ndarray = data_f64 * window
-
-        # Вычисляем РПФ
-        fft_result: np.ndarray = np.fft.rfft(windowed)
-        # Нормализация: |X[k]|² / Σw²[n] — энергия, нормализованная по окну
-        # Это даёт значения, сопоставимые с энергией Гёрцеля
-        window_energy: float = np.sum(window ** 2)
-        magnitudes: np.ndarray = (np.abs(fft_result) ** 2) / window_energy
-
-        # Берём энергию ближайшего бина (интерполяция не нужна для DTMF)
-        # Параллельная интерполяция ломается на асимметричных пиках
-        idx = self._freq_indices
-        energies_arr = magnitudes[idx].copy()
-
-        # Маппинг в словарь
-        energies: Dict[str, float] = {}
-        for i, freq in enumerate(self._config.all_dtmf_freqs):
-            energies[str(freq)] = float(energies_arr[i])
-
-        return energies
+        return magnitudes[self._freq_indices].copy()
 
 
 # ---------------------------------------------------------------------------
 # Состояние дебаунсинга
 # ---------------------------------------------------------------------------
 class DebounceState(Enum):
-    """Состояния машины дебаунсинга."""
-
     IDLE = "idle"
     DEBOUNCING = "debouncing"
     COOLDOWN = "cooldown"
@@ -297,190 +183,146 @@ class DTMFDetector:
     """
     Детектор нажатий DTMF-кнопок.
 
-    Комбинирует декодер (Гёрцель/БПФ) с:
-    - Проверкой энергии сигнала (RMS threshold)
-    - Twist detection (соотношение двух тонов)
-    - Проверкой отношения пиков (≥10 дБ)
-    - Timer-based debounce (защита от множественных срабатываний)
-
     Оптимизации:
-    - last_energies — кэш последних энергий для визуализации (без пересчёта)
-    - reverse_symbols — предвычисленный reverse-маппинг для speed
-    - last_rms — последнее вычисленное RMS значение
-
-    Пример:
-        >>> config = Config()
-        >>> detector = DTMFDetector(config)
-        >>> symbol = detector.detect(audio_chunk)
-        >>> if symbol:
-        ...     print(f"Pressed: {symbol}")
-        >>> energies = detector.last_energies  # для визуализации
-        >>> rms = detector.last_rms  # для диагностики
+      - last_energies — кэш для визуализации
+      - Массивы вместо словарей в горячем пути
+      - Предвычисленный маппинг (low_idx, high_idx) → symbol
     """
 
     def __init__(self, config: Config) -> None:
-        """
-        Args:
-            config: Объект конфигурации.
-        """
-        self._config: Config = config
+        self._config = config
         self._decoder: BaseDecoder = self._create_decoder()
         self._state: DebounceState = DebounceState.IDLE
         self._debounce_count: int = 0
         self._cooldown_count: int = 0
         self._last_detected: Optional[str] = None
-
-        # Кэш последних энергий (чтобы не пересчитывать для визуализации)
         self._last_energies: Dict[str, float] = {}
-        # Последнее вычисленное RMS (не нужно вычислять повторно)
         self._last_rms: float = 0.0
 
-        # Предвычисленный reverse-маппинг: {symbol: (low_freq, high_freq)}
-        self._reverse_symbols: Dict[str, Tuple[int, int]] = {}
-        for (low, high), sym in config.symbols.items():
-            self._reverse_symbols[sym] = (low, high)
+        # Предвычисленные структуры для быстрого маппинга
+        self._all_freqs = config.all_dtmf_freqs
+        self._low_freqs = config.low_freqs
+        self._high_freqs = config.high_freqs
+        self._n_low = len(self._low_freqs)
+        self._n_high = len(self._high_freqs)
+
+        # Индексы низких/высоких частот в общем массиве
+        self._low_indices = np.array(
+            [self._all_freqs.index(f) for f in self._low_freqs], dtype=np.intp
+        )
+        self._high_indices = np.array(
+            [self._all_freqs.index(f) for f in self._high_freqs], dtype=np.intp
+        )
+
+        # Маппинг (low_freq, high_freq) → symbol
+        self._symbol_map = config.symbols
 
         self._callback = self._create_default_callback()
 
     def _create_decoder(self) -> BaseDecoder:
-        """Создать декодер в зависимости от конфигурации."""
         if self._config.algorithm == "goertzel":
-            decoder: BaseDecoder = GoertzelDecoder(self._config)
-            logger.info("Using Goertzel decoder")
+            decoder = GoertzelDecoder(self._config)
         else:
             decoder = FFTDecoder(self._config)
-            logger.info("Using FFT decoder")
         return decoder
 
     @staticmethod
-    def _create_default_callback() -> "callable":
-        """Создать callback по умолчанию для обнаруженных символов."""
-
+    def _create_default_callback():
         def default_callback(symbol: str) -> None:
             logger.info("DTMF detected: '%s'", symbol)
 
         return default_callback
 
-    def set_callback(self, callback: "callable") -> None:
-        """
-        Установить callback-функцию для обнаруженных символов.
-
-        Args:
-            callback: Функция, вызываемая при обнаружении символа.
-                      Принимает один аргумент — строку символа.
-        """
+    def set_callback(self, callback) -> None:
         self._callback = callback
 
     def detect(self, data: np.ndarray) -> Optional[str]:
         """
-        Определить нажатую кнопку DTMF в аудио-чанке.
-
-        Алгоритм:
-        1. Проверка энергии (отсечение тишины)
-        2. Вызов декодера для получения энергий
-        3. Twist detection (соотношение двух тонов)
-        4. Проверка отношения пиков
-        5. Debounce-машина состояний
-
-        Args:
-            data: Аудио-чанк (mono, float64).
+        Определить нажатую кнопку DTMF.
 
         Returns:
-            Символ нажатой кнопки или None.
-            RMS сохраняется в свойство last_rms.
+            Символ или None.
         """
-        # 1. Проверка энергии (отсечение тишины) — ОДИН РАЗ
-        rms: float = AudioCapture.compute_rms(data)
+        # 1. RMS — отсечение тишины
+        rms = AudioCapture.compute_rms(data)
         self._last_rms = rms
         if rms < self._config.energy_threshold:
             self._reset_debounce()
             return None
-        logger.debug("Frame RMS: %.4f, threshold: %.4f", rms, self._config.energy_threshold)
 
-        # 2. Декодирование
-        energies: Dict[str, float] = self._decoder.process_frame(data)
-        # Сохраняем кэш для визуализации
-        self._last_energies = energies
+        # 2. Декодирование → массив энергий (8,)
+        energies_arr = self._decoder.process_frame(data)
 
-        # 3. Проверка на перегрузку микрофона
-        max_energy_val: float = max(energies.values()) if energies else 0.0
+        # Кэш для визуализации (словарь — только здесь, один раз за фрейм)
+        self._last_energies = {
+            str(f): float(energies_arr[i])
+            for i, f in enumerate(self._all_freqs)
+        }
+
+        # 3. Проверка перегрузки
+        max_energy_val = float(np.max(energies_arr))
         if max_energy_val > self._config.max_energy:
             self._reset_debounce()
             return None
 
-        # 4. Поиск максимальных энергий в каждой группе
-        low_freqs: List[int] = self._config.low_freqs
-        high_freqs: List[int] = self._config.high_freqs
+        # 4. Поиск максимумов в группах (векторизованно)
+        low_energies = energies_arr[self._low_indices]
+        high_energies = energies_arr[self._high_indices]
 
-        max_low: int = 0
-        max_low_energy: float = 0.0
-        second_low_energy: float = 0.0
-        for freq in low_freqs:
-            key: str = str(freq)
-            energy: float = energies.get(key, 0.0)
-            if energy > max_low_energy:
-                second_low_energy = max_low_energy
-                max_low_energy = energy
-                max_low = freq
-            elif energy > second_low_energy:
-                second_low_energy = energy
+        max_low_idx = int(np.argmax(low_energies))
+        max_high_idx = int(np.argmax(high_energies))
 
-        max_high: int = 0
-        max_high_energy: float = 0.0
-        second_high_energy: float = 0.0
-        for freq in high_freqs:
-            key: str = str(freq)
-            energy = energies.get(key, 0.0)
-            if energy > max_high_energy:
-                second_high_energy = max_high_energy
-                max_high_energy = energy
-                max_high = freq
-            elif energy > second_high_energy:
-                second_high_energy = energy
+        max_low_energy = float(low_energies[max_low_idx])
+        max_high_energy = float(high_energies[max_high_idx])
 
-        # 5. Twist detection — соотношение энергий двух тонов
-        twist_db: float = 10.0 * np.log10(max_low_energy / max_high_energy) if max_high_energy > 1e-10 else 0.0
+        max_low_freq = self._low_freqs[max_low_idx]
+        max_high_freq = self._high_freqs[max_high_idx]
+
+        # 5. Вторые максимумы для проверки отношения пиков
+        low_energies_copy = low_energies.copy()
+        low_energies_copy[max_low_idx] = -1.0
+        second_low_energy = float(np.max(low_energies_copy))
+
+        high_energies_copy = high_energies.copy()
+        high_energies_copy[max_high_idx] = -1.0
+        second_high_energy = float(np.max(high_energies_copy))
+
+        # 6. Twist detection
+        if max_high_energy > 1e-10:
+            twist_db = 10.0 * np.log10(max_low_energy / max_high_energy)
+        else:
+            twist_db = 0.0
+
         if twist_db < self._config.twist_min or twist_db > self._config.twist_max:
             self._reset_debounce()
             return None
 
-        # 6. Проверка отношения пиков (победитель >> второе место)
-        low_peak_ratio: float = 10.0 * np.log10(
-            max_low_energy / second_low_energy) if second_low_energy > 1e-10 else 999.0
-        high_peak_ratio: float = 10.0 * np.log10(
-            max_high_energy / second_high_energy) if second_high_energy > 1e-10 else 999.0
+        # 7. Отношение пиков
+        if second_low_energy > 1e-10:
+            low_peak_ratio = 10.0 * np.log10(max_low_energy / second_low_energy)
+        else:
+            low_peak_ratio = 999.0
+
+        if second_high_energy > 1e-10:
+            high_peak_ratio = 10.0 * np.log10(max_high_energy / second_high_energy)
+        else:
+            high_peak_ratio = 999.0
+
         if low_peak_ratio < self._config.peak_ratio_db or high_peak_ratio < self._config.peak_ratio_db:
             self._reset_debounce()
             return None
 
-        # 7. Маппинг в символ (используем предвычисленный reverse-маппинг)
-        if (max_low, max_high) not in self._config.symbols:
+        # 8. Маппинг
+        symbol = self._symbol_map.get((max_low_freq, max_high_freq))
+        if symbol is None:
             self._reset_debounce()
             return None
 
-        symbol: str = self._config.symbols[(max_low, max_high)]
-
-        # 8. Debounce-машина состояний
-        result = self._process_debounce(symbol)
-        return result
+        # 9. Debounce
+        return self._process_debounce(symbol)
 
     def _process_debounce(self, symbol: str) -> Optional[str]:
-        """
-        Обработка debounce-машины состояний.
-
-        States:
-            IDLE → DEBOUNCING (при обнаружении сигнала)
-            DEBOUNCING → COOLDOWN (если сигнал N кадров подряд)
-            COOLDOWN → IDLE (по таймеру)
-
-        Args:
-            symbol: Символ, детектированный в текущем чанке.
-
-        Returns:
-            Символ если произошло срабатывание, иначе None.
-        """
         if self._state == DebounceState.IDLE:
-            # Начинаем отсчёт
             self._state = DebounceState.DEBOUNCING
             self._debounce_count = 1
             self._last_detected = symbol
@@ -490,17 +332,15 @@ class DTMFDetector:
             if symbol == self._last_detected:
                 self._debounce_count += 1
                 if self._debounce_count >= self._config.debounce_frames:
-                    # Срабатывание!
                     self._state = DebounceState.COOLDOWN
                     self._cooldown_count = 0
                     self._callback(symbol)
                     return symbol
             else:
-                # Сигнал изменился — сброс
                 self._state = DebounceState.IDLE
                 self._debounce_count = 0
                 self._last_detected = symbol
-                return None
+            return None
 
         if self._state == DebounceState.COOLDOWN:
             self._cooldown_count += 1
@@ -508,61 +348,36 @@ class DTMFDetector:
                 self._state = DebounceState.IDLE
                 self._debounce_count = 0
                 self._cooldown_count = 0
-
         return None
 
     def _reset_debounce(self) -> None:
-        """Сбросить debounce-машину в состояние IDLE."""
         self._state = DebounceState.IDLE
         self._debounce_count = 0
         self._cooldown_count = 0
 
     @property
     def state(self) -> DebounceState:
-        """Текущее состояние debounce-машины."""
         return self._state
 
     @property
     def last_detected(self) -> Optional[str]:
-        """Последний детектированный символ."""
         return self._last_detected
 
     @property
     def last_rms(self) -> float:
-        """Последнее вычисленное RMS значение."""
         return self._last_rms
 
     @property
     def last_energies(self) -> Dict[str, float]:
-        """Последние вычисленные энергии (кэш для визуализации)."""
         return self._last_energies
 
-    @property
-    def reverse_symbols(self) -> Dict[str, Tuple[int, int]]:
-        """Предвычисленный reverse-маппинг: symbol → (low_freq, high_freq)."""
-        return self._reverse_symbols
-
 
 # ---------------------------------------------------------------------------
-# Фабрика декодеров
+# Фабрика
 # ---------------------------------------------------------------------------
 def create_decoder(algorithm: str, config: Config) -> BaseDecoder:
-    """
-    Фабричная функция для создания декодера.
-
-    Args:
-        algorithm: 'goertzel' или 'fft'.
-        config: Объект конфигурация.
-
-    Returns:
-        Экземпляр BaseDecoder.
-
-    Raises:
-        ValueError: Если алгоритм неизвестен.
-    """
     if algorithm == "goertzel":
         return GoertzelDecoder(config)
     elif algorithm == "fft":
         return FFTDecoder(config)
-    else:
-        raise ValueError(f"Unknown algorithm: {algorithm}. Use 'goertzel' or 'fft'.")
+    raise ValueError(f"Unknown algorithm: {algorithm}")
