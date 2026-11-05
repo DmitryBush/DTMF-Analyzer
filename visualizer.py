@@ -393,5 +393,102 @@ class DTMFVisualizer:
         self.start()
         return self
 
+    def finalize(
+            self,
+            audio_data: np.ndarray,
+            detected: List[Tuple[float, str]],
+            sample_rate: int,
+    ) -> None:
+        """
+        Показать финальный график с осциллограммой всего файла
+        и маркерами позиций обнаруженных символов.
+
+        Args:
+            audio_data: Полный моно-сигнал float64.
+            detected: Список кортежей (позиция_в_секундах, символ).
+            sample_rate: Частота дискретизации.
+        """
+        if self._fig is None:
+            logger.warning("No figure to finalize")
+            return
+
+        with self._lock:
+            # Обновляем осциллограмму на весь файл
+            if self._line_osc is not None:
+                t_axis_full = np.arange(len(audio_data), dtype=np.float64) / sample_rate
+                self._line_osc.set_data(t_axis_full, audio_data)
+                self._ax_osc.set_xlim(0, t_axis_full[-1])
+                self._ax_osc.set_xlabel("Time (s)")
+                # Автомасштаб по амплитуде
+                if len(audio_data) > 0:
+                    self._ax_osc.set_ylim(-max(1.0, np.max(np.abs(audio_data)) * 1.1),
+                                          max(1.0, np.max(np.abs(audio_data)) * 1.1))
+
+            # Добавляем вертикальные линии на позициях обнаруженных символов
+            colors_markers = [
+                "#ff0000", "#00ff00", "#0000ff", "#ff8800", "#8800ff",
+                "#008888", "#ff0088", "#88ff00", "#0088ff", "#880088",
+                "#ffff00", "#00ffff", "#ff4444", "#44ff44", "#4444ff",
+                "#ff8844", "#44ff88", "#8844ff", "#4488ff", "#88ff44",
+                "#ff4488", "#8844ff", "#4488ff", "#ff8844", "#44ff88",
+            ]
+            for idx, (time_sec, symbol) in enumerate(detected):
+                color = colors_markers[idx % len(colors_markers)]
+                self._ax_osc.axvline(
+                    x=time_sec,
+                    color=color,
+                    linestyle=":" if idx > 0 else "-",
+                    alpha=0.6,
+                    linewidth=1.0,
+                )
+                # Подпись символа
+                if idx == 0 or abs(detected[idx - 1][0] - time_sec) > 0.3:
+                    self._ax_osc.text(
+                        time_sec,
+                        0.95,
+                        symbol,
+                        ha="center",
+                        va="bottom",
+                        fontsize=10,
+                        fontweight="bold",
+                        color=color,
+                        transform=self._ax_osc.get_xaxis_transform(),
+                        bbox=dict(
+                            boxstyle="round,pad=0.2",
+                            facecolor=color,
+                            alpha=0.3,
+                        ),
+                    )
+
+            # Обновляем заголовок с итогами
+            n_symbols = len(detected)
+            duration = len(audio_data) / sample_rate
+            title = (
+                f"DTMF Analyzer — Final: {n_symbols} symbol(s) detected "
+                f"({duration:.2f}s)"
+            )
+            self._fig.suptitle(title, fontsize=14, fontweight="bold")
+
+            # Текстовый блок с деталями
+            if detected:
+                symbol_list = ", ".join(
+                    f"{sym}@{t:.3f}s" for t, sym in detected
+                )
+                self._text_symbol_text = f"Total: {n_symbols} symbols\n{symbol_list}"
+                self._text_symbol.set_text(self._text_symbol_text)
+                self._text_symbol.get_bbox_patch().set_facecolor("lightgreen")
+            else:
+                self._text_symbol_text = "No DTMF symbols detected"
+                self._text_symbol.set_text(self._text_symbol_text)
+                self._text_symbol.get_bbox_patch().set_facecolor("lightyellow")
+
+        logger.info("Finalizing: %d symbols, %.3fs duration", n_symbols, duration)
+        self._fig.canvas.draw()
+        self._fig.canvas.flush_events()
+
+        logger.info("Showing final plot — close window to exit")
+        plt.pause(0.1)  # Ensure window is drawn
+        plt.show(block=True)  # Block until user closes the window
+
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[no-untyped-def]
         self.stop()

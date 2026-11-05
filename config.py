@@ -106,8 +106,6 @@ class Config:
 
     def __post_init__(self) -> None:
         """Валидация параметров."""
-        if self.sample_rate not in (8000, 16000):
-            raise ValueError(f"sample_rate must be 8000 or 16000, got {self.sample_rate}")
         if not (512 <= self.chunk_size <= 4096):
             raise ValueError(f"chunk_size must be 512-4096, got {self.chunk_size}")
         if self.algorithm not in ("goertzel", "fft"):
