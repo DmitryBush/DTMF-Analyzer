@@ -321,9 +321,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Создание визуализатора
     visualizer = DTMFVisualizer(config)
 
-    # Запуск визуализатора
-    visualizer.start()
-
     try:
         # Анализ чанками
         detected = analyze_chunked(
