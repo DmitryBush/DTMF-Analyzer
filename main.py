@@ -52,6 +52,7 @@ class DTMFAnalyzer:
             file_path: Optional[str] = None,
             realtime_factor: float = 1.0,
             step: Optional[int] = None,
+            no_gui: bool = False,
     ) -> None:
         self._config: Config = config
         self._file_path = file_path
@@ -65,6 +66,7 @@ class DTMFAnalyzer:
         self._running = False
         self._analysis_thread = None
         self._shutdown_event = threading.Event()
+        self._no_gui: bool = no_gui
 
         self._detected_symbols: list[tuple[float, str]] = []
         self._frame_counter: int = 0
@@ -89,7 +91,11 @@ class DTMFAnalyzer:
 
         self._detector = DTMFDetector(self._config)
         self._detector.set_callback(self._on_dtmf_detected)
-        self._visualizer = DTMFVisualizer(self._config)
+        if not self._no_gui:
+            self._visualizer = DTMFVisualizer(self._config)
+        else:
+            self._visualizer = None
+            logger.info("Headless mode: visualizer disabled")
 
         logger.info(
             "Components initialized: algorithm=%s, sample_rate=%d, chunk_size=%d",
@@ -271,7 +277,7 @@ class DTMFAnalyzer:
                 symbol = self._detector.detect(chunk) if self._detector else None
 
                 now = time.perf_counter()
-                if now - last_update >= update_interval and self._visualizer:
+                if now - last_update >= update_interval and self._visualizer is not None:
                     energies = self._detector.last_energies if self._detector else {}
                     self._visualizer.update(
                         audio_data=chunk,
@@ -351,7 +357,7 @@ class DTMFAnalyzer:
             if self._audio:
                 self._audio.start()  # <-- NEW: явный старт
 
-            if self._visualizer:
+            if self._visualizer is not None:
                 self._visualizer.start()
 
             self._analysis_thread = threading.Thread(
@@ -364,7 +370,8 @@ class DTMFAnalyzer:
             logger.info("DTMF Analyzer running. Press Ctrl+C to stop.")
             while self._running and not self._shutdown_event.is_set():
                 self._shutdown_event.wait(timeout=0.05)
-                if self._visualizer and self._visualizer._fig:
+                if (self._visualizer is not None
+                        and self._visualizer._fig is not None):
                     self._visualizer._fig.canvas.flush_events()
 
             if not self._running and not self._shutdown_event.is_set():
@@ -398,7 +405,7 @@ class DTMFAnalyzer:
             print("  No DTMF symbols detected.")
         print("=" * 60)
 
-        if self._visualizer and self._audio:
+        if self._visualizer is not None and self._audio is not None:
             try:
                 self._visualizer.finalize(
                     self._audio.audio_data,
@@ -444,18 +451,33 @@ def parse_args() -> argparse.Namespace:
         description="DTMF Analyzer — Real-time Dual-Tone Multi-Frequency Detection",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+
+
     parser.add_argument(
         "--file",
         type=str,
         default=None,
         help="Analyze WAV file instead of microphone",
     )
+
     parser.add_argument(
         "--realtime-factor",
         type=float,
         default=1.0,
         help="File playback speed: 1.0=realtime, 0=max speed, >1 faster",
     )
+
+    parser.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="Headless mode: no matplotlib window (for Raspberry Pi without display)",
+    )
+    parser.add_argument(
+        "--pi",
+        action="store_true",
+        help="Raspberry Pi profile: slower viz, smaller figure, lower DPI",
+    )
+
     parser.add_argument(
         "--step",
         type=int,
@@ -580,6 +602,13 @@ def main() -> None:
     )
     if args.threshold is not None:
         object.__setattr__(config, "energy_threshold", args.threshold)
+
+    if args.pi:
+        # RPi: снижаем нагрузку на визуализацию
+        object.__setattr__(config, "viz_update_ms", 100)
+        object.__setattr__(config, "viz_figsize", (6.0, 4.0))
+        object.__setattr__(config, "viz_dpi", 80)
+        print("[--pi] Visualizer: 10 FPS, 6x4\", 80 DPI", file=sys.stderr)
 
     analyzer = DTMFAnalyzer(
         config,

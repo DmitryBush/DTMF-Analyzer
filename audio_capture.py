@@ -132,16 +132,11 @@ class AudioCapture:
     # Публичные методы
     # ------------------------------------------------------------------
     def get_chunk(self) -> Optional[np.ndarray]:
-        """
-        Получить последний аудио-чанк.
-
-        Returns:
-            Массив numpy (N,) с сэмплами float64, или None если нет данных.
-        """
         with self._lock:
             if self._latest_chunk is None:
                 return None
-            return self._latest_chunk.copy()
+            # Одна копия: сразу в float64 — совместимо с BLAS-путём декодера
+            return self._latest_chunk.astype(np.float64, copy=True)
 
     def get_history(self) -> np.ndarray:
         """

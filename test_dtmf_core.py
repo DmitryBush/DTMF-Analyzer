@@ -95,7 +95,7 @@ class TestConfig:
         assert config.sample_rate == 8000
         assert config.chunk_size == 1024
         assert config.algorithm == "goertzel"
-        assert config.energy_threshold == 0.5
+        assert config.energy_threshold == 0.1  # было 0.5
         assert config.debounce_frames == 3
         assert config.cooldown_frames == 10
 
@@ -130,7 +130,7 @@ class TestConfig:
     def test_invalid_sample_rate(self) -> None:
         """Недопустимая частота дискретизации вызывает ошибку."""
         with pytest.raises(ValueError, match="sample_rate"):
-            Config(sample_rate=44100)
+            Config(sample_rate=12345)  # было 44100 — теперь оно валидно
 
     def test_invalid_chunk_size(self) -> None:
         """Недопустимый размер чанка вызывает ошибку."""

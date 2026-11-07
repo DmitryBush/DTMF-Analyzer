@@ -92,73 +92,54 @@ class BaseDecoder(ABC):
 # ---------------------------------------------------------------------------
 class GoertzelDecoder(BaseDecoder):
     """
-    Декодер DTMF на основе алгоритма Гёрцеля.
+    Декодер DTMF на основе точечного произведения (sparse DFT).
 
-    Оптимизирован с Numba JIT (@njit(parallel=True)) для C-скорости.
-    При наличии numba — в 10-50 раз быстрее чистого Python.
-    Fallback на vectorized NumPy при отсутствии numba.
+    Эквивалентен алгоритму Гёрцеля по результату: |X_k|² для каждой
+    целевой частоты k. Реализован через предвычисленные cos/sin-матрицы
+    и одно матричное умножение на кадр — BLAS на C-уровне.
 
-    Сложность: O(N × F), где F=16 — количество целевых частот.
-
-    Пример:
-        >>> config = Config()
-        >>> decoder = GoertzelDecoder(config)
-        >>> energies = decoder.process_frame(audio_data)
+    Не требует numba. Сложность: O(F × N) арифметики в BLAS,
+    F=8, N=1024 → 8192 умножений-сложений на кадр.
     """
 
     def __init__(self, config: Config) -> None:
-        """
-        Args:
-            config: Объект конфигурации.
-        """
         self._config: Config = config
         self._N: int = config.chunk_size
         self._fs: int = config.sample_rate
         self._all_freqs: List[int] = config.all_dtmf_freqs
         self._n_freqs: int = len(self._all_freqs)
+        self._freq_keys: List[str] = [str(f) for f in self._all_freqs]
 
-        # Предвычисляем коэффициенты как numpy-массив (для Numba)
-        self._coeffs_arr: np.ndarray = np.zeros(self._n_freqs, dtype=np.float64)
-        self._freq_keys: List[str] = []
-        for i, freq in enumerate(self._all_freqs):
-            key: str = str(freq)
-            self._freq_keys.append(key)
-            k: int = round(freq * self._N / self._fs)
-            omega: float = 2.0 * np.pi * k / self._N
-            self._coeffs_arr[i] = 2.0 * np.cos(omega)
+        # Предвычисляем cos/sin-матрицы (F, N) один раз при старте.
+        # X_k = sum(x[n] * exp(-j*2π*k*n/N))
+        # real = sum(x[n]*cos(2π*k*n/N)),  imag = -sum(x[n]*sin(2π*k*n/N))
+        k = np.round(
+            np.array(self._all_freqs, dtype=np.float64) * self._N / self._fs
+        ).astype(np.int64)
+        n = np.arange(self._N, dtype=np.float64)
+        angles = 2.0 * np.pi * np.outer(k, n) / self._N  # (F, N)
 
-        # Флаг: используем Numba или fallback
-        self._use_numba: bool = _NUMBA_AVAILABLE and _goertzel_parallel is not None
-        if self._use_numba:
-            logger.info("GoertzelDecoder: using Numba JIT (parallel)")
-        else:
-            logger.info("GoertzelDecoder: Numba not available, using fallback")
+        # ascontiguousarray — обязательно для быстрого BLAS-пути
+        self._cos_mat: np.ndarray = np.ascontiguousarray(np.cos(angles))
+        self._sin_mat: np.ndarray = np.ascontiguousarray(-np.sin(angles))
+
+        logger.info(
+            "GoertzelDecoder: matrix-based (BLAS), F=%d, N=%d, "
+            "mem=%.1f KB",
+            self._n_freqs, self._N,
+            (self._cos_mat.nbytes + self._sin_mat.nbytes) / 1024,
+        )
 
     def process_frame(self, data: np.ndarray) -> Dict[str, float]:
-        """
-        Вычислить энергию Гёрцеля для всех 16 частот DTMF.
+        # Приводим к float64 один раз (BLAS ждёт float64)
+        if data.dtype != np.float64:
+            data = data.astype(np.float64, copy=False)
 
-        Args:
-            data: Массив сэмплов (mono).
+        real = self._cos_mat @ data       # (F,)
+        imag = self._sin_mat @ data       # (F,)
+        energies = real * real + imag * imag
 
-        Returns:
-            Словарь {frequency_str: energy}.
-        """
-        data_f64: np.ndarray = data.astype(np.float64)
-
-        if self._use_numba:
-            # Numba JIT — C-скорость
-            energies_arr = _goertzel_parallel(data_f64, self._coeffs_arr)
-        else:
-            # Fallback: vectorized NumPy (без циклов Python)
-            energies_arr = self._goertzel_numpy(data_f64, self._coeffs_arr)
-
-        # Маппинг в словарь
-        energies: Dict[str, float] = {}
-        for i, key in enumerate(self._freq_keys):
-            energies[key] = energies_arr[i]
-
-        return energies
+        return {key: float(energies[i]) for i, key in enumerate(self._freq_keys)}
 
     @staticmethod
     def _goertzel_numpy(
@@ -204,9 +185,9 @@ class FFTDecoder(BaseDecoder):
     - np.hann вместо устаревшего np.hanning
 
     Пример:
-        >>> config = Config()
-        >>> decoder = FFTDecoder(config)
-        >>> spectrum = decoder.process_frame(audio_data)
+        config = Config()
+        decoder = FFTDecoder(config)
+        spectrum = decoder.process_frame(audio_data)  # audio_data — np.ndarray
     """
 
     def __init__(self, config: Config) -> None:
@@ -217,6 +198,7 @@ class FFTDecoder(BaseDecoder):
         self._config: Config = config
         self._N: int = config.chunk_size
         self._fs: int = config.sample_rate
+        self._window: np.ndarray = np.hanning(self._N).astype(np.float64)
 
         # Предвычисление: индексы бинов для всех 8 частот DTMF
         self._freq_bins: np.ndarray = np.fft.rfftfreq(self._N, d=1.0 / self._fs)
@@ -309,13 +291,13 @@ class DTMFDetector:
     - last_rms — последнее вычисленное RMS значение
 
     Пример:
-        >>> config = Config()
-        >>> detector = DTMFDetector(config)
-        >>> symbol = detector.detect(audio_chunk)
-        >>> if symbol:
-        ...     print(f"Pressed: {symbol}")
-        >>> energies = detector.last_energies  # для визуализации
-        >>> rms = detector.last_rms  # для диагностики
+        config = Config()
+        detector = DTMFDetector(config)
+        symbol = detector.detect(audio_chunk)   # audio_chunk — np.ndarray float64
+        if symbol:
+            print(f"Pressed: {symbol}")
+        energies = detector.last_energies       # для визуализации
+        rms = detector.last_rms
     """
 
     def __init__(self, config: Config) -> None:
@@ -390,7 +372,8 @@ class DTMFDetector:
             RMS сохраняется в свойство last_rms.
         """
         # 1. Проверка энергии (отсечение тишины) — ОДИН РАЗ
-        rms: float = AudioCapture.compute_rms(data)
+        data64 = data if data.dtype == np.float64 else data.astype(np.float64, copy=False)
+        rms: float = float(np.sqrt(np.mean(data64 * data64)))
         self._last_rms = rms
         if rms < self._config.energy_threshold:
             self._reset_debounce()

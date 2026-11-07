@@ -42,7 +42,18 @@ class Config:
 
     # --- Аудио ---
     sample_rate: int = 8000
-    """Частота дискретизации (Гц). Допустимые значения: 8000, 16000."""
+    """Частота дискретизации (Гц). Стандартные: 8000, 16000, 
+    22050, 32000, 44100, 48000. Для DTMF минимум 8000 (Найквист 4000 > 1633)."""
+
+    # --- Визуализация (RPi-friendly tunables) ---
+    viz_update_ms: int = 50
+    """Интервал между кадрами анимации, мс. Desktop: 50, RPi: 100."""
+
+    viz_figsize: Tuple[float, float] = (8.0, 6.0)
+    """Размер окна matplotlib в дюймах. RPi: (6, 4) или меньше."""
+
+    viz_dpi: int = 100
+    """DPI окна matplotlib. RPi: 80 и ниже."""
 
     chunk_size: int = 1024
     """Размер аудио-чанка (сэмплов). Диапазон: 512–4096."""
@@ -70,8 +81,9 @@ class Config:
     # --- Пороги энергии ---
     energy_threshold: float = 0.1
     """Порог RMS для отсечения тишины / фонового шума.
-    Типичные микрофоны дают RMS 0.01–0.1 при разговоре.
-    0.5 отсекает тишину и слабый фоновый шум."""
+    Микрофоны дают 0.01–0.1; тихие записи/динамик телефона — 0.005–0.02.
+    Для реальных записей через динамик обычно нужно 0.02 и ниже
+    (запускать с --threshold 0.02)."""
 
     max_energy: float = 500000.0
     """Максимальная допустимая энергия (перегрузка микрофона)."""
@@ -106,6 +118,12 @@ class Config:
 
     def __post_init__(self) -> None:
         """Валидация параметров."""
+        _VALID_SAMPLE_RATES = (8000, 11025, 16000, 22050, 32000, 44100, 48000)
+        if self.sample_rate not in _VALID_SAMPLE_RATES:
+            raise ValueError(
+                f"sample_rate must be one of {_VALID_SAMPLE_RATES}, "
+                f"got {self.sample_rate}"
+            )
         if not (512 <= self.chunk_size <= 4096):
             raise ValueError(f"chunk_size must be 512-4096, got {self.chunk_size}")
         if self.algorithm not in ("goertzel", "fft"):
