@@ -22,12 +22,13 @@ import sys
 import threading
 import time
 from typing import Optional
+
 import numpy as np
 
-from file_source import FileSource, get_wav_sample_rate
 from audio_capture import AudioCapture
 from config import Config
 from dtmf_decoder import DTMFDetector
+from file_source import FileSource, get_wav_sample_rate
 from visualizer import DTMFVisualizer
 
 logger: logging.Logger = logging.getLogger("dtmf.main")
@@ -161,7 +162,7 @@ class DTMFAnalyzer:
                     ch = indata[:, 0]
                 else:
                     ch = indata
-                rms = float(np.sqrt(np.mean(np.square(ch.astype(np.float64)))))
+                rms = float(np.sqrt(np.mean(np.square(ch.astype(np.float32)))))
                 rms_values.append(rms)
 
         stream = None

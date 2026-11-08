@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Dict, List, Tuple
 
+import numpy as np
+
 # ---------------------------------------------------------------------------
 # Логирование
 # ---------------------------------------------------------------------------
@@ -113,8 +115,12 @@ class Config:
     log_level: str = "INFO"
     """Уровень логирования."""
 
+    # --- Предвычисленные cos/sin-матрицы (float32) ---
+    _cos_mat: np.ndarray = field(init=False, repr=False)
+    _sin_mat: np.ndarray = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
-        """Валидация параметров."""
+        """Валидация параметров и предвычисление cos/sin-матриц."""
         _VALID_SAMPLE_RATES = (8000, 11025, 16000, 22050, 32000, 44100, 48000)
         if self.sample_rate not in _VALID_SAMPLE_RATES:
             raise ValueError(
@@ -131,6 +137,40 @@ class Config:
             raise ValueError("energy_threshold must be non-negative")
         if self.max_energy <= 0:
             raise ValueError("max_energy must be positive")
+
+        # Предвычисление cos/sin-матриц для алгоритма Гёрцеля (float32 для NEON SIMD)
+        object.__setattr__(self, "_cos_mat", self._build_cos_sin_matrices()[0])
+        object.__setattr__(self, "_sin_mat", self._build_cos_sin_matrices()[1])
+
+    @staticmethod
+    def _build_cos_sin_matrices() -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Предвычислить cos/sin-матрицы для алгоритма Гёрцеля.
+
+        Returns:
+            Кортеж (cos_mat, sin_mat) типа float32, shape (F, N).
+        """
+        N: int = 1024  # chunk_size по умолчанию
+        fs: int = 8000
+        all_freqs: List[int] = DTMF_LOW_FREQS + DTMF_HIGH_FREQS
+        k = np.round(
+            np.array(all_freqs, dtype=np.float32) * N / fs
+        ).astype(np.int64)
+        n = np.arange(N, dtype=np.float32)
+        angles = 2.0 * np.pi * np.outer(k, n) / N  # (F, N)
+        cos_mat: np.ndarray = np.ascontiguousarray(np.cos(angles), dtype=np.float32)
+        sin_mat: np.ndarray = np.ascontiguousarray(-np.sin(angles), dtype=np.float32)
+        return cos_mat, sin_mat
+
+    @property
+    def cos_mat(self) -> np.ndarray:
+        """Предвычисленная cos-матрица для Goertzel (float32, shape=(16, N))."""
+        return self._cos_mat
+
+    @property
+    def sin_mat(self) -> np.ndarray:
+        """Предвычисленная sin-матрица для Goertzel (float32, shape=(16, N))."""
+        return self._sin_mat
 
     @cached_property
     def goertzel_k(self) -> Dict[str, int]:
