@@ -82,8 +82,8 @@ class DTMFVisualizer:
         self._n_freqs: int = len(self._dtmf_freqs)
 
         # Данные для графиков
-        self._time_data: np.ndarray = np.zeros(0, dtype=np.float64)
-        self._bar_heights: np.ndarray = np.zeros(self._n_freqs, dtype=np.float64)
+        self._time_data: np.ndarray = np.zeros(0, dtype=np.float32)
+        self._bar_heights: np.ndarray = np.zeros(self._n_freqs, dtype=np.float32)
         self._spec_data: Dict[str, float] = {}
         self._detected_symbol: Optional[str] = None
         self._detected_low_freq: int = 0
@@ -93,7 +93,7 @@ class DTMFVisualizer:
 
         # Предвычисленная ось времени для осциллограммы
         self._osc_t_axis: np.ndarray = np.arange(
-            -self._config.chunk_size, 0, dtype=np.float64
+            -self._config.chunk_size, 0, dtype=np.float32
         )
 
         # Прямой маппинг символ → (low_freq, high_freq)
@@ -136,7 +136,7 @@ class DTMFVisualizer:
         self._ax_osc.grid(True, alpha=0.3)
 
         n_osc: int = self._config.chunk_size
-        t_axis: np.ndarray = np.arange(-n_osc, 0, dtype=np.float64)
+        t_axis: np.ndarray = np.arange(-n_osc, 0, dtype=np.float32)
 
         self._line_osc, = self._ax_osc.plot(
             t_axis, np.zeros(n_osc),
@@ -236,7 +236,7 @@ class DTMFVisualizer:
         """Обновить данные осциллограммы."""
         if audio_data is None or len(audio_data) == 0:
             return
-        self._time_data = audio_data.astype(np.float64, copy=True)
+        self._time_data = audio_data.astype(np.float32, copy=True)
         self._rms_value = float(np.sqrt(np.mean(np.square(self._time_data))))
 
     def _update_spectrum(
@@ -256,7 +256,7 @@ class DTMFVisualizer:
 
         raw_vals = np.array(
             [float(energies.get(k, 0.0)) for k in self._freq_labels],
-            dtype=np.float64,
+            dtype=np.float32,
         )
         # Используем амплитуду (корень из энергии) для наглядности, как на графике DTMF Energy
         amplitudes = np.sqrt(np.maximum(raw_vals, 0.0))
@@ -377,7 +377,7 @@ class DTMFVisualizer:
         ax_osc.set_ylabel("Amplitude")
         ax_osc.grid(True, alpha=0.3)
 
-        t_axis_full = np.arange(len(audio_data), dtype=np.float64) / sample_rate
+        t_axis_full = np.arange(len(audio_data), dtype=np.float32) / sample_rate
         ax_osc.plot(t_axis_full, audio_data, color="#1f77b4", linewidth=0.5)
         if len(audio_data) > 0:
             ylim_max = max(1.0, float(np.max(np.abs(audio_data))) * 1.1)
@@ -426,7 +426,7 @@ class DTMFVisualizer:
         if len(audio_data) > 0 and sample_rate > 0:
             fft_vals = np.abs(np.fft.rfft(audio_data))
             fft_freqs = np.fft.rfftfreq(len(audio_data), d=1.0 / sample_rate)
-            bar_vals = np.zeros(self._n_freqs, dtype=np.float64)
+            bar_vals = np.zeros(self._n_freqs, dtype=np.float32)
             tol = self._config.frequency_tolerance
             for i, f in enumerate(self._dtmf_freqs):
                 mask = (fft_freqs >= f - tol) & (fft_freqs <= f + tol)
@@ -436,7 +436,7 @@ class DTMFVisualizer:
             if max_bar > 1e-9:
                 bar_vals = bar_vals / max_bar
         else:
-            bar_vals = np.zeros(self._n_freqs, dtype=np.float64)
+            bar_vals = np.zeros(self._n_freqs, dtype=np.float32)
 
         ax_spec.bar(x_pos, bar_vals, width=0.78, color=bar_colors)
         ax_spec.set_xticks(x_pos)
