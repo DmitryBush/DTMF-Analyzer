@@ -120,12 +120,13 @@ class DTMFVisualizer:
     # ------------------------------------------------------------------
     def _create_figure(self) -> None:
         """Создать фигуру matplotlib с подграфиками."""
-        # Оптимизация 3: Убран constrained_layout (дорогой пересчёт каждый кадр)
-        # tight_layout вызывается ОДИН РАЗ при создании
+
         self._fig, (self._ax_osc, self._ax_spec) = plt.subplots(
             2, 1,
-            figsize=(8, 6),  # Уменьшен для экономии памяти GPU
+            figsize=self._config.viz_figsize,
+            dpi=self._config.viz_dpi,
         )
+
         # rect оставляет место для suptitle сверху и bottom text снизу
         self._fig.tight_layout(rect=[0, 0.03, 1, 0.95])
         self._fig.suptitle(
@@ -365,8 +366,8 @@ class DTMFVisualizer:
         self._animation = FuncAnimation(
             self._fig,
             self._animate,
-            interval=50,
-            blit=False,  # blit=True вызывает AttributeError на TkAgg (matplotlib bug)
+            interval=self._config.viz_update_ms,
+            blit=False,
             cache_frame_data=False,
             save_count=0,
         )
