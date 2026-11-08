@@ -4,12 +4,6 @@
 Использует sounddevice.InputStream в callback-режиме для минимизации
 задержек и предотвращения блокировок. Данные хранятся в потокобезопасном
 ring buffer (collections.deque с ограниченным размером).
-
-Особенности:
-- Фильтрация только входных устройств (микрофоны)
-- Deduplication устройств по имени
-- Приоритет WASAPI > ASIO > DirectSound > MME (Windows)
-- Display-индексы для удобного выбора пользователем
 """
 
 from __future__ import annotations
@@ -41,17 +35,6 @@ _HOST_API_PRIORITY: dict[str, int] = {
 class AudioCapture:
     """
     Захват аудио с микрофона в реальном времени.
-
-    Использует callback-режим sounddevice для минимальной задержки.
-    Данные копируются в ring buffer с фиксированным maxsize —
-    при переполнении старые чанки отбрасываются (предотвращение OOM).
-
-    Пример использования:
-        >>> config = Config()
-        >>> with AudioCapture(config) as ac:
-        ...     ac.start()
-        ...     chunk = ac.get_chunk()
-        ...     ac.stop()
     """
 
     def __init__(self, config: Config) -> None:
@@ -62,11 +45,12 @@ class AudioCapture:
             config: Объект конфигурации приложения.
         """
         self._config: Config = config
-        self._buffer: deque[np.ndarray] = deque(maxlen=10)
+        self._buffer: deque[np.ndarray] = deque(maxlen=30)
         self._lock: threading.Lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
         self._running: bool = False
         self._latest_chunk: Optional[np.ndarray] = None
+        self._prev_chunk: Optional[np.ndarray] = None
         self._history: deque[np.ndarray] = deque(maxlen=50)
         # Статистика для диагностики
         self._frame_count: int = 0
@@ -86,19 +70,11 @@ class AudioCapture:
     ) -> None:
         """
         Callback-функция sounddevice. Вызывается из аудио-потока.
-
-        Args:
-            indata: Входящие данные (N, channels) — float32, диапазон [-1, 1].
-            frames: Количество сэмплов в текущем кадре.
-            time_info: Информация о времени от sounddevice.
-            status: Флаги статуса (overload, underflow и т.д.).
         """
-        # Счётчик кадров и тайминг для диагностики
         self._frame_count += 1
         self._last_frame_time = time.perf_counter()
 
         if status:
-            # Проверяем статус потока безопасно
             status_str = str(status).lower()
             if "overrun" in status_str or "overload" in status_str:
                 self._xrun_count += 1
@@ -115,15 +91,21 @@ class AudioCapture:
             if "output" in status_str:
                 logger.warning("Output error at frame %d: %s", self._frame_count, status)
 
-        # Моно-сигнал: берём первый канал
+        # Моно-сигнал: берём первый канал и обязательно копируем память
         if indata.ndim > 1:
-            data: np.ndarray = indata[:, 0]
+            data: np.ndarray = indata[:, 0].copy()
         else:
-            data = indata
+            data = indata.copy()
 
-        # Сохраняем ссылку без copy — копирование будет в get_chunk()
-        # sounddevice может переиспользовать буфер, поэтому get_chunk() делает .copy()
         with self._lock:
+            # Промежуточный чанк с 50% перекрытием (overlap),
+            # чтобы сигнал на стыке двух чанков не разрезался пополам
+            if self._prev_chunk is not None and len(self._prev_chunk) == len(data):
+                half = len(data) // 2
+                overlap_chunk = np.concatenate((self._prev_chunk[half:], data[:half]))
+                self._buffer.append(overlap_chunk)
+
+            self._prev_chunk = data
             self._latest_chunk = data
             self._buffer.append(data)
             self._history.append(data)
@@ -132,18 +114,16 @@ class AudioCapture:
     # Публичные методы
     # ------------------------------------------------------------------
     def get_chunk(self) -> Optional[np.ndarray]:
+        """Получить следующий чанк из очереди."""
         with self._lock:
-            if self._latest_chunk is None:
+            if not self._buffer:
                 return None
-            # Одна копия: сразу в float64 — совместимо с BLAS-путём декодера
-            return self._latest_chunk.astype(np.float64, copy=True)
+            chunk = self._buffer.popleft()
+            return chunk.astype(np.float64, copy=False)
 
     def get_history(self) -> np.ndarray:
         """
         Получить историю захваченных данных для осциллограммы.
-
-        Returns:
-            Объединённый массив всех доступных сэмплов.
         """
         with self._lock:
             if not self._history:
@@ -153,16 +133,6 @@ class AudioCapture:
     def get_stats(self) -> dict:
         """
         Получить статистику захвата для диагностики.
-
-        Returns:
-            Словарь со статистикой:
-            - running: bool — работает ли поток
-            - frames: int — обработано кадров
-            - xruns: int — переполнений буфера
-            - buffer_size: int — размер буфера
-            - history_size: int — размер истории
-            - elapsed_seconds: float — время работы
-            - fps: float — кадров в секунду
         """
         elapsed: float = time.perf_counter() - self._start_time if self._start_time else 0
         return {
@@ -180,15 +150,6 @@ class AudioCapture:
     # ------------------------------------------------------------------
     @staticmethod
     def _get_device_host_api(device_index: int) -> str:
-        """
-        Получить имя host API для устройства.
-
-        Args:
-            device_index: Индекс устройства в sd.query_devices().
-
-        Returns:
-            Имя host API (WASAPI, ASIO, MME, DirectSound и т.д.).
-        """
         try:
             for api in sd.query_hostapis():
                 if device_index in api.get("devices", []):
@@ -199,12 +160,6 @@ class AudioCapture:
 
     @staticmethod
     def _get_input_candidates() -> list[tuple[int, dict]]:
-        """
-        Получить список всех устройств с входными каналами.
-
-        Returns:
-            Список кортежей (индекс, dict_устройства).
-        """
         all_devices = sd.query_devices()
         return [
             (i, dev) for i, dev in enumerate(all_devices)
@@ -215,16 +170,6 @@ class AudioCapture:
     def _deduplicate_devices(
             candidates: list[tuple[int, dict]],
     ) -> list[tuple[int, dict]]:
-        """
-        Deduplicate устройств по имени с приоритетом WASAPI.
-
-        Args:
-            candidates: Список входных устройств.
-
-        Returns:
-            Список уникальных устройств (лучший вариант каждого имени).
-        """
-        # Группируем по имени (case-insensitive)
         seen: dict[str, list[tuple[int, dict]]] = {}
         for idx, dev in candidates:
             name_key = dev["name"].strip().lower()
@@ -237,7 +182,6 @@ class AudioCapture:
             if len(variants) == 1:
                 result.append(variants[0])
             else:
-                # Сортируем по приоритету host API
                 def _api_priority(item: tuple[int, dict]) -> int:
                     dev_idx = item[0]
                     api_name = AudioCapture._get_device_host_api(dev_idx)
@@ -252,15 +196,6 @@ class AudioCapture:
     def _sort_devices(
             devices: list[tuple[int, dict]],
     ) -> list[tuple[int, dict]]:
-        """
-        Сортировать устройства: DEFAULT сначала, затем по индексу.
-
-        Args:
-            devices: Список устройств.
-
-        Returns:
-            Отсортированный список.
-        """
         default_dev = sd.default.device
         default_input_idx = default_dev[0] if default_dev else -1
 
@@ -272,30 +207,15 @@ class AudioCapture:
 
     @staticmethod
     def list_devices() -> None:
-        """
-        Вывести список доступных входных аудиоустройств.
-
-        - Показывает только устройства с входными каналами (микрофоны)
-        - Deduplicates по имени устройства
-        - Приоритет: WASAPI > ASIO > DirectSound > MME
-        - Default устройство отмечено ★
-
-        Пример:
-            >>> AudioCapture.list_devices()
-        """
         candidates = AudioCapture._get_input_candidates()
 
         if not candidates:
             print("\nNo audio input devices found on this system.\n")
             return
 
-        # Deduplication
         best = AudioCapture._deduplicate_devices(candidates)
-
-        # Сортировка: DEFAULT сначала
         best = AudioCapture._sort_devices(best)
 
-        # Вывод
         print("\n=== AVAILABLE AUDIO INPUT DEVICES ===")
         print(f"{'#':<4} {'Device Name':<55} {'Channels'}")
         print("-" * 75)
@@ -314,15 +234,6 @@ class AudioCapture:
 
     @classmethod
     def get_real_device_index(cls, display_index: int) -> Optional[int]:
-        """
-        Преобразовать display-индекс из list_devices() в реальный индекс устройства.
-
-        Args:
-            display_index: Индекс из deduplicated списка (0, 1, 2, ...).
-
-        Returns:
-            Реальный индекс устройства sounddevice или None.
-        """
         candidates = cls._get_input_candidates()
         best = cls._deduplicate_devices(candidates)
         best = cls._sort_devices(best)
@@ -333,52 +244,23 @@ class AudioCapture:
 
     @staticmethod
     def compute_rms(data: np.ndarray) -> float:
-        """
-        Вычислить среднеквадратичное значение (RMS) сигнала.
-
-        Args:
-            data: Массив сэмплов.
-
-        Returns:
-            Значение RMS (float).
-        """
         return float(np.sqrt(np.mean(np.square(data.astype(np.float64)))))
 
     @staticmethod
     def is_silent(data: np.ndarray, threshold: float) -> bool:
-        """
-        Проверить, является ли сигнал тишиной (энергия ниже порога).
-
-        Args:
-            data: Массив сэмплов.
-            threshold: Порог RMS.
-
-        Returns:
-            True если RMS < threshold.
-        """
         return AudioCapture.compute_rms(data) < threshold
 
     def start(self) -> None:
-        """
-        Запустить захват аудио.
-
-        Raises:
-            ValueError: Если устройство не найдено или не имеет входных каналов.
-            sd.PortAudioError: Если PortAudio не может открыть поток.
-        """
         if self._running:
             logger.warning("Audio capture already running")
             return
 
         all_devices = sd.query_devices()
 
-        # Определяем device_id
         if self._config.input_device == -1:
-            # Используем default input device
             default_dev = sd.default.device
             device_id = default_dev[0] if default_dev else None
 
-            # Fallback: первое доступное input-устройство
             if device_id is None or device_id == -1:
                 candidates = self._get_input_candidates()
                 if candidates:
@@ -386,7 +268,6 @@ class AudioCapture:
                 else:
                     device_id = None
         else:
-            # Пользователь указал display-индекс — преобразуем в реальный
             device_id = self.get_real_device_index(self._config.input_device)
 
         if device_id is None:
@@ -394,7 +275,6 @@ class AudioCapture:
                 "No valid audio input device. Check your microphone connection."
             )
 
-        # Валидация: устройство действительно имеет входные каналы
         if device_id < len(all_devices):
             dev_info = all_devices[device_id]
             if dev_info["max_input_channels"] == 0:
@@ -420,8 +300,7 @@ class AudioCapture:
             blocksize=self._config.chunk_size,
             channels=1,
             callback=self._audio_callback,
-            # finished_callback убран — вызывает premature stop
-            latency='low',  # Минимальная задержка
+            latency='low',
         )
         self._stream.start()
         self._start_time = time.perf_counter()
@@ -434,7 +313,6 @@ class AudioCapture:
         )
 
     def stop(self) -> None:
-        """Остановить захват аудио."""
         if not self._running:
             return
 
@@ -449,48 +327,9 @@ class AudioCapture:
             self._running = False
             logger.info("Audio capture stopped")
 
-    def _on_stream_finished(self) -> None:
-        """Вызывается когда поток аудио завершается (неожиданно)."""
-        elapsed: float = time.perf_counter() - self._start_time if self._start_time else 0
-        time_since_last_frame: float = (
-            time.perf_counter() - self._last_frame_time
-            if self._last_frame_time
-            else 0
-        )
-        device_id = self._stream.device if self._stream else "unknown"
-
-        logger.error("=" * 60)
-        logger.error("AUDIO STREAM FINISHED!")
-        logger.error("  Duration: %.1f seconds", elapsed)
-        logger.error("  Frames processed: %d", self._frame_count)
-        logger.error("  Xruns (overruns): %d", self._xrun_count)
-        logger.error("  Time since last frame: %.3f seconds", time_since_last_frame)
-        logger.error("  Device ID: %s", device_id)
-        logger.error("")
-        logger.error("Possible causes:")
-        logger.error("  1. Device was disconnected or disabled")
-        logger.error("  2. Device is exclusive-mode locked by another app")
-        logger.error("  3. Buffer size/sample rate incompatible with device")
-        logger.error("  4. PortAudio internal error")
-        logger.error("")
-        logger.error("Suggested fixes:")
-        logger.error("  - Try a different device: --input-device <INDEX>")
-        logger.error("  - Try different chunk size: --chunk-size 512")
-        logger.error("  - Close other audio apps (Discord, browsers, etc.)")
-        logger.error("  - Run: python test_audio.py --list")
-        logger.error("=" * 60)
-        self._running = False
-
     def restart(self) -> bool:
-        """
-        Перезапустить аудио-поток.
-
-        Returns:
-            True если поток успешно перезапущен, False в случае ошибки.
-        """
         logger.info("restart() called, current _running=%s", self._running)
 
-        # Всегда закрываем старый поток перед перезапуском
         if self._stream is not None:
             try:
                 logger.info("Closing old stream before restart...")
@@ -501,10 +340,8 @@ class AudioCapture:
                 logger.warning("Error closing old stream: %s", exc)
             self._stream = None
 
-        # Восстанавливаем состояние
         self._start_time = time.perf_counter()
         self._last_frame_time = 0.0
-        # Не сбрасываем frame_count и xrun_count — они для статистики
 
         all_devices = sd.query_devices()
         device_id = self._config.input_device
@@ -535,7 +372,6 @@ class AudioCapture:
                 blocksize=self._config.chunk_size,
                 channels=1,
                 callback=self._audio_callback,
-                # finished_callback убран — вызывает premature stop
                 latency='low',
             )
             self._stream.start()
@@ -550,12 +386,9 @@ class AudioCapture:
             logger.error("Failed to restart stream: %s", exc)
             return False
 
-    # ------------------------------------------------------------------
-    # Контекстный менеджер
-    # ------------------------------------------------------------------
     def __enter__(self) -> "AudioCapture":
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[no-untyped-def]
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.stop()

@@ -113,11 +113,9 @@ class GoertzelDecoder(BaseDecoder):
         # Предвычисляем cos/sin-матрицы (F, N) один раз при старте.
         # X_k = sum(x[n] * exp(-j*2π*k*n/N))
         # real = sum(x[n]*cos(2π*k*n/N)),  imag = -sum(x[n]*sin(2π*k*n/N))
-        k = np.round(
-            np.array(self._all_freqs, dtype=np.float64) * self._N / self._fs
-        ).astype(np.int64)
+        freqs = np.array(self._all_freqs, dtype=np.float64)
         n = np.arange(self._N, dtype=np.float64)
-        angles = 2.0 * np.pi * np.outer(k, n) / self._N  # (F, N)
+        angles = 2.0 * np.pi * np.outer(freqs, n) / self._fs  # (F, N) — точные частоты
 
         # ascontiguousarray — обязательно для быстрого BLAS-пути
         self._cos_mat: np.ndarray = np.ascontiguousarray(np.cos(angles))
@@ -450,23 +448,16 @@ class DTMFDetector:
     def _process_debounce(self, symbol: str) -> Optional[str]:
         """
         Обработка debounce-машины состояний.
-
-        States:
-            IDLE → DEBOUNCING (при обнаружении сигнала)
-            DEBOUNCING → COOLDOWN (если сигнал N кадров подряд)
-            COOLDOWN → IDLE (по таймеру)
-
-        Args:
-            symbol: Символ, детектированный в текущем чанке.
-
-        Returns:
-            Символ если произошло срабатывание, иначе None.
         """
         if self._state == DebounceState.IDLE:
-            # Начинаем отсчёт
             self._state = DebounceState.DEBOUNCING
             self._debounce_count = 1
             self._last_detected = symbol
+            if self._debounce_count >= self._config.debounce_frames:
+                self._state = DebounceState.COOLDOWN
+                self._cooldown_count = 0
+                self._callback(symbol)
+                return symbol
             return None
 
         if self._state == DebounceState.DEBOUNCING:
@@ -479,20 +470,38 @@ class DTMFDetector:
                     self._callback(symbol)
                     return symbol
             else:
-                # Сигнал изменился — сброс
-                self._state = DebounceState.IDLE
-                self._debounce_count = 0
+                # Сигнал сменился на другой — сразу считаем его 1-м кадром (не теряем!)
+                self._debounce_count = 1
+                self._last_detected = symbol
+            return None
+
+        if self._state == DebounceState.COOLDOWN:
+            if symbol == self._last_detected:
+                # Тот же самый тон всё ещё звучит — продлеваем ожидание его конца
+                self._cooldown_count = 0
+                return None
+            else:
+                # Без паузы начался другой тон — сразу начинаем его дебаунс
+                self._state = DebounceState.DEBOUNCING
+                self._debounce_count = 1
                 self._last_detected = symbol
                 return None
 
+        return None
+
+    def _reset_debounce(self) -> None:
+        """Сбросить debounce-машину при тишине или шуме."""
         if self._state == DebounceState.COOLDOWN:
             self._cooldown_count += 1
             if self._cooldown_count >= self._config.cooldown_frames:
                 self._state = DebounceState.IDLE
                 self._debounce_count = 0
                 self._cooldown_count = 0
-
-        return None
+                self._last_detected = None
+        else:
+            self._state = DebounceState.IDLE
+            self._debounce_count = 0
+            self._cooldown_count = 0
 
     def _reset_debounce(self) -> None:
         """Сбросить debounce-машину в состояние IDLE."""
