@@ -1,7 +1,8 @@
+#!/usr/bin/env python3
 """
-Тестовый скрипт для диагностики аудиоустройств.
+Диагностика аудиоустройств.
 
-Запуск: python test_audio.py [--device INDEX]
+Запуск: python tests/ui/test_audio.py [--device INDEX]
 
 Проверяет:
 1. Можно ли открыть устройство
@@ -32,12 +33,10 @@ def test_device(device_index: int, sample_rate: int = 8000, blocksize: int = 102
     print(f"  Default input: {device_index == sd.default.device[0]}")
     print(f"{'=' * 60}\n")
 
-    # Проверяем, есть ли входные каналы
     if dev["max_input_channels"] == 0:
         print("SKIP: Device has no input channels")
         return False
 
-    # Пробуем открыть поток
     data_received = []
     callback_error = None
     frame_count = [0]
@@ -68,12 +67,10 @@ def test_device(device_index: int, sample_rate: int = 8000, blocksize: int = 102
         stream.start()
         print("Stream started successfully!\n")
 
-        # Ждём данные
         print("Recording for 3 seconds...")
         start = time.time()
         while time.time() - start < 3:
             time.sleep(0.1)
-            # Проверяем, есть ли данные
             if data_received:
                 last_rms = data_received[-1]
                 if last_rms > 0.001:
@@ -84,7 +81,6 @@ def test_device(device_index: int, sample_rate: int = 8000, blocksize: int = 102
         stream.stop()
         stream.close()
 
-        # Анализируем результаты
         print(f"\n{'=' * 60}")
         print(f"Results:")
         print(f"  Total frames: {frame_count[0]}")
@@ -117,20 +113,18 @@ def test_device(device_index: int, sample_rate: int = 8000, blocksize: int = 102
             try:
                 stream.stop()
                 stream.close()
-            except:
+            except Exception:
                 pass
         return False
 
 
 def main():
-    # Парсим аргументы
     device_index = -1
     args = sys.argv[1:]
     for i, arg in enumerate(args):
         if arg == "--device" and i + 1 < len(args):
             device_index = int(args[i + 1])
         elif arg == "--list":
-            # Показать все устройства
             all_devices = sd.query_devices()
             print("\nAvailable devices:")
             for idx, dev in enumerate(all_devices):

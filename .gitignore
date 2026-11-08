@@ -221,3 +221,7 @@ __marimo__/
 
 /.idea
 /node_modules/
+
+# Test artifacts
+tests/__pycache__/
+tests/fixtures/*.wav
