@@ -149,21 +149,17 @@ def analyze_chunked(
             break
 
         chunk = data[i: i + chunk_size]
-        energies = detector.detect(chunk)
+        symbol = detector.detect(chunk)
 
-        if energies is not None:
-            # energies — это возвращаемое значение detect(), но нам нужно
-            # получить символ из detector.last_detected
-            symbol = detector.last_detected
-            if symbol:
-                time_sec = i / sample_rate
-                detected.append((time_sec, symbol))
-                logger.info(
-                    "[%08.3fs] Detected: '%s'",
-                    time_sec,
-                    symbol,
-                )
-                # Пауза после обнаружения символа
+        if symbol is not None:
+            time_sec = i / sample_rate
+            detected.append((time_sec, symbol))
+            logger.info(
+                "[%08.3fs] Detected: '%s'",
+                time_sec,
+                symbol,
+            )
+            if pause > 0:
                 time.sleep(pause)
 
         # Обновляем визуализатор (последний чанк + энергии)

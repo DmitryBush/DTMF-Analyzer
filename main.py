@@ -107,10 +107,8 @@ class DTMFAnalyzer:
     def _on_dtmf_detected(self, symbol: str) -> None:
         logger.info(">>> DTMF DETECTED: '%s'", symbol)
         if self._file_mode:
-            time_sec = (
-                    self._frame_counter * self._config.chunk_size
-                    / self._config.sample_rate
-            )
+            step = self._audio._step if self._audio else self._config.chunk_size
+            time_sec = (self._frame_counter * step) / self._config.sample_rate
             self._detected_symbols.append((time_sec, symbol))
 
     def _test_audio_device(self) -> None:
@@ -237,15 +235,6 @@ class DTMFAnalyzer:
                     pass
 
         logger.info("=" * 50)
-
-    def _on_dtmf_detected(self, symbol: str) -> None:
-        """
-        Callback при обнаружении DTMF-символа.
-
-        Args:
-            symbol: Обнаруженный символ (0-9, *, #, A-D).
-        """
-        logger.info(">>> DTMF DETECTED: '%s'", symbol)
 
     def _analysis_loop(self) -> None:
         logger.info("Analysis loop started")

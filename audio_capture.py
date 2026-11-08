@@ -62,11 +62,12 @@ class AudioCapture:
             config: Объект конфигурации приложения.
         """
         self._config: Config = config
-        self._buffer: deque[np.ndarray] = deque(maxlen=10)
+        self._buffer: deque[np.ndarray] = deque(maxlen=30)
         self._lock: threading.Lock = threading.Lock()
         self._stream: Optional[sd.InputStream] = None
         self._running: bool = False
         self._latest_chunk: Optional[np.ndarray] = None
+        self._prev_chunk: Optional[np.ndarray] = None
         self._history: deque[np.ndarray] = deque(maxlen=50)
         # Статистика для диагностики
         self._frame_count: int = 0
@@ -116,27 +117,36 @@ class AudioCapture:
                 logger.warning("Output error at frame %d: %s", self._frame_count, status)
 
         # Моно-сигнал: берём первый канал
-        if indata.ndim > 1:
-            data: np.ndarray = indata[:, 0]
-        else:
-            data = indata
+                # Моно-сигнал: берём первый канал и обязательно копируем память
+                # Моно-сигнал: берём первый канал и обязательно копируем память
+                if indata.ndim > 1:
+                    data: np.ndarray = indata[:, 0].copy()
+                else:
+                    data = indata.copy()
 
-        # Сохраняем ссылку без copy — копирование будет в get_chunk()
-        # sounddevice может переиспользовать буфер, поэтому get_chunk() делает .copy()
-        with self._lock:
-            self._latest_chunk = data
-            self._buffer.append(data)
-            self._history.append(data)
+                with self._lock:
+                    # Добавляем промежуточный чанк с 50% перекрытием (overlap),
+                    # чтобы сигнал, попавший на границу двух чанков, не разрезался пополам
+                    if self._prev_chunk is not None and len(self._prev_chunk) == len(data):
+                        half = len(data) // 2
+                        overlap_chunk = np.concatenate((self._prev_chunk[half:], data[:half]))
+                        self._buffer.append(overlap_chunk)
 
-    # ------------------------------------------------------------------
-    # Публичные методы
-    # ------------------------------------------------------------------
-    def get_chunk(self) -> Optional[np.ndarray]:
-        with self._lock:
-            if self._latest_chunk is None:
-                return None
-            # Одна копия: сразу в float64 — совместимо с BLAS-путём декодера
-            return self._latest_chunk.astype(np.float64, copy=True)
+                    self._prev_chunk = data
+                    self._latest_chunk = data
+                    self._buffer.append(data)
+                    self._history.append(data)
+
+                # ------------------------------------------------------------------
+                # Публичные методы
+                # ------------------------------------------------------------------
+
+            def get_chunk(self) -> Optional[np.ndarray]:
+                with self._lock:
+                    if not self._buffer:
+                        return None
+                    chunk = self._buffer.popleft()
+                    return chunk.astype(np.float64, copy=False)
 
     def get_history(self) -> np.ndarray:
         """

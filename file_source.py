@@ -90,7 +90,8 @@ class FileSource:
         self._realtime_factor = realtime_factor
         self._data, self._sample_rate = load_wav(filepath)
         self._chunk_size = config.chunk_size
-        self._step = step if step is not None else config.chunk_size
+        # По умолчанию перекрытие 50% (chunk_size // 2), чтобы не пропускать тоны на стыках
+        self._step = step if step is not None else max(1, config.chunk_size // 2)
         self._pos = 0
         self._running = False
         self._start_time = 0.0
