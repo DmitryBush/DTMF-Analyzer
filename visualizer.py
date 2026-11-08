@@ -1,621 +1,350 @@
-"""
-Визуализация DTMF-сигналов в реальном времени.
-
-Использует matplotlib.animation.FuncAnimation для неблокирующего
-обновления графиков в отдельном потоке.
-
-Состав графика:
-  1. Осциллограмма — временное представление сигнала
-  2. Амплитудный спектр — с маркерами на частотах DTMF
-  3. Текстовый блок с текущим вердиктом
-"""
-
-from __future__ import annotations
-
 import logging
 import threading
 from typing import Dict, List, Optional, Tuple
 
-import matplotlib
-
-# Автоматический выбор доступного backend
-_available_backends = ["TkAgg", "Qt5Agg", "Qt4Agg", "WXAgg", "Agg"]
-_backend_selected = False
-for _backend in _available_backends:
-    try:
-        matplotlib.use(_backend, force=True)
-        _backend_selected = True
-        break
-    except Exception:
-        continue
-if not _backend_selected:
-    matplotlib.use("Agg", force=True)
-import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation
-from matplotlib.lines import Line2D
 import numpy as np
+import pyqtgraph as pg
+from pyqtgraph.Qt import QtCore, QtWidgets
 
 from config import Config
 
-logger: logging.Logger = logging.getLogger("dtmf.visualizer")
+logger = logging.getLogger("dtmf.visualizer")
 
+pg.setConfigOptions(antialias=False, background="w", foreground="k")
+
+_OSC_TARGET_POINTS: int = 256
+
+
+# ---------------------------------------------------------------------------
+# Совместимость PyQt5 / PyQt6 / PySide2 / PySide6
+# ---------------------------------------------------------------------------
+def _qt_exec(obj) -> int:
+    """PyQt6/PySide6: .exec(); PyQt5/PySide2: .exec_()."""
+    if hasattr(obj, "exec"):
+        return obj.exec()
+    return obj.exec_()
+
+
+try:
+    _DASH_LINE = QtCore.Qt.PenStyle.DashLine
+except AttributeError:
+    _DASH_LINE = QtCore.Qt.DashLine
+
+try:
+    _ALIGN_CENTER = QtCore.Qt.AlignmentFlag.AlignCenter
+except AttributeError:
+    _ALIGN_CENTER = QtCore.Qt.AlignCenter
 
 class DTMFVisualizer:
-    """
-    Визуализация DTMF-анализа в реальном времени.
-
-    Создаёт окно matplotlib с двумя подграфиками:
-    - Осциллограмма (верхний)
-    - Спектр с маркерами DTMF (нижний)
-
-    Пример:
-        >>> config = Config()
-        >>> viz = DTMFVisualizer(config)
-        >>> viz.start()
-        >>> viz.update(data, energies, detected_symbol)
-        >>> # ... later ...
-        >>> viz.stop()
-    """
-
     def __init__(self, config: Config) -> None:
-        """
-        Инициализация визуализатора.
+        self._config = config
+        self._lock = threading.Lock()
 
-        Args:
-            config: Объект конфигурации.
-        """
-        self._config: Config = config
-        self._fig: Optional[plt.Figure] = None
-        self._ax_osc: Optional[plt.Axes] = None
-        self._ax_spec: Optional[plt.Axes] = None
-        self._line_osc: Optional[Line2D] = None
-        self._line_spec: Optional[Line2D] = None
-        self._markers: List[Line2D] = []
-        self._marker_low: Optional[Line2D] = None
-        self._marker_high: Optional[Line2D] = None
-        self._text_symbol: Optional[plt.Text] = None
-        self._text_rms: Optional[plt.Text] = None
-        self._animation: Optional[FuncAnimation] = None
-        self._lock: threading.Lock = threading.Lock()
+        self._osc_y = np.zeros(_OSC_TARGET_POINTS, dtype=np.float64)
+        self._bar_heights = np.zeros(8, dtype=np.float64)
+        self._bar_colors: List[str] = []  # ТОЛЬКО строки, не QBrush!
+        self._symbol_text = "—"
+        self._info_text = "RMS: 0.000 | State: IDLE"
 
-        # Данные для графиков
-        self._time_data: np.ndarray = np.zeros(0, dtype=np.float64)
-        self._spec_data: Dict[str, float] = {}
-        # Предвычисленный массив спектра — обновляется в _update_spectrum
-        # Размер = rfft output size = chunk_size/2 + 1
-        n_fft: int = min(self._config.fft_bins, self._config.chunk_size)
-        n_rfft: int = n_fft // 2 + 1
-        self._spec_array: np.ndarray = np.zeros(n_rfft, dtype=np.float64)
-        self._detected_symbol: Optional[str] = None
-        # Предвычисленные частоты обнаруженного символа (без поиска по словарю)
-        self._detected_low_freq: float = 0.0
-        self._detected_high_freq: float = 0.0
-        self._rms_value: float = 0.0
-        self._state_label: str = "IDLE"
-
-        # Оптимизация 4: Предвычисленная ось времени для осциллограммы
-        self._osc_t_axis: np.ndarray = np.arange(
-            -self._config.chunk_size, 0, dtype=np.float64
-        )
-
-        # Оптимизация 5: Прямой маппинг символ → (low_freq, high_freq) — O(1)
-        self._symbol_freqs: Dict[str, Tuple[float, float]] = {
-            sym: (float(low), float(high))
-            for (low, high), sym in self._config.symbols.items()
+        self._all_freqs = list(config.all_dtmf_freqs)
+        self._n_freqs = len(self._all_freqs)
+        self._symbol_freqs = {
+            sym: (int(low), int(high))
+            for (low, high), sym in config.symbols.items()
         }
+        self._freq_to_idx = {f: i for i, f in enumerate(self._all_freqs)}
+        self._default_colors = [
+            "#4C72B0" if f in config.low_freqs else "#8172B3"
+            for f in self._all_freqs
+        ]
+        self._bar_colors = list(self._default_colors)
 
-        # Оптимизация 6: Текстовые данные хранятся отдельно от Artist
-        self._text_symbol_text: str = "Symbol: —"
-        self._text_rms_text: str = "RMS: 0.000\nState: IDLE"
+        step = max(1, config.chunk_size // _OSC_TARGET_POINTS)
+        self._osc_x = (
+            np.arange(-config.chunk_size, 0, step, dtype=np.float64)
+            / config.sample_rate
+        )
+        self._osc_n = len(self._osc_x)
 
-        # Настройка шрифтов
-        plt.rcParams.update({
-            "font.size": 10,
-            "axes.titlesize": 11,
-            "axes.labelsize": 9,
-        })
+        self._app: Optional[QtWidgets.QApplication] = None
+        self._win: Optional[pg.GraphicsLayoutWidget] = None
+        self._plot_osc: Optional[pg.PlotItem] = None
+        self._plot_spec: Optional[pg.PlotItem] = None
+        self._curve_osc: Optional[pg.PlotDataItem] = None
+        self._bars: Optional[pg.BarGraphItem] = None
+        self._label_symbol: Optional[pg.LabelItem] = None
+        self._label_info: Optional[pg.LabelItem] = None
+        self._timer: Optional[QtCore.QTimer] = None
+        self._running = False
 
     # ------------------------------------------------------------------
-    # Создание графика
-    # ------------------------------------------------------------------
-    def _create_figure(self) -> None:
-        """Создать фигуру matplotlib с подграфиками."""
+    def _create_gui(self) -> None:
+        # mkQApp возвращает существующий QApplication или создаёт новый.
+        # Это рекомендуемый pyqtgraph-способ — безопаснее QApplication([]).
+        self._app = pg.mkQApp("DTMF Analyzer")
 
-        self._fig, (self._ax_osc, self._ax_spec) = plt.subplots(
-            2, 1,
-            figsize=self._config.viz_figsize,
-            dpi=self._config.viz_dpi,
-        )
-
-        # rect оставляет место для suptitle сверху и bottom text снизу
-        self._fig.tight_layout(rect=[0, 0.03, 1, 0.95])
-        self._fig.suptitle(
-            "DTMF Analyzer — Real-time Signal Analysis",
-            fontsize=14, fontweight="bold",
-        )
+        self._win = pg.GraphicsLayoutWidget(title="DTMF Analyzer")
+        self._win.resize(800, 600)
+        self._win.ci.layout.setSpacing(0)
 
         # --- Осциллограмма ---
-        self._ax_osc.set_title("Oscilloscope (Time Domain)")
-        self._ax_osc.set_xlabel("Time (samples)")
-        self._ax_osc.set_ylabel("Amplitude")
-        self._ax_osc.grid(True, alpha=0.3)
-
-        # Осциллограмма показывает один чанк (размер = chunk_size)
-        n_osc: int = self._config.chunk_size
-        t_axis: np.ndarray = np.arange(-n_osc, 0, dtype=np.float64)
-
-        self._line_osc, = self._ax_osc.plot(
-            t_axis, np.zeros(n_osc),
-            color="#1f77b4", linewidth=0.8, alpha=0.8,
-        )
-        self._ax_osc.set_ylim(-1.1, 1.1)
+        self._plot_osc = self._win.addPlot(row=0, col=0, title="Oscilloscope")
+        self._plot_osc.setYRange(-1.1, 1.1, padding=0)
+        self._plot_osc.setXRange(float(self._osc_x[0]), 0.0, padding=0)
+        self._plot_osc.showGrid(x=False, y=True, alpha=0.15)
+        self._plot_osc.hideAxis("bottom")
+        self._curve_osc = self._plot_osc.plot(pen=pg.mkPen("#1f77b4", width=1))
 
         # --- Спектр ---
-        self._ax_spec.set_title(
-            "Spectrum (Frequency Domain) — DTMF Detection",
+        self._plot_spec = self._win.addPlot(row=1, col=0, title="DTMF Energy")
+        self._plot_spec.setYRange(0, 1.1, padding=0)
+        self._plot_spec.setXRange(-0.5, self._n_freqs - 0.5, padding=0)
+        self._plot_spec.getAxis("bottom").setTicks(
+            [[(i, str(f)) for i, f in enumerate(self._all_freqs)]]
         )
-        self._ax_spec.set_xlabel("Frequency (Hz)")
-        self._ax_spec.set_ylabel("Energy")
-        self._ax_spec.grid(True, alpha=0.3)
+        self._bars = pg.BarGraphItem(
+            x=np.arange(self._n_freqs),
+            height=self._bar_heights,
+            width=0.8,
+            brushes=[pg.mkBrush(c) for c in self._default_colors],
+            pen=None,
+        )
+        self._plot_spec.addItem(self._bars)
 
-        # Частотная ось
-        n_fft: int = min(self._config.fft_bins, self._config.chunk_size)
-        self._freq_axis: np.ndarray = np.fft.rfftfreq(
-            n_fft, d=1.0 / self._config.sample_rate,
+        # --- Текст ---
+        self._label_symbol = pg.LabelItem(justify="center")
+        self._label_info = pg.LabelItem(justify="left")
+        self._win.addItem(self._label_symbol, row=2, col=0)
+        self._win.addItem(self._label_info, row=3, col=0)
+        self._label_symbol.setText(
+            "<span style='font-size:24pt;color:#888'>—</span>"
         )
-        # Кэш индексов для быстрого маппинга частот DTMF → бин спектра
-        self._spec_indices: np.ndarray = np.array(
-            [int(round(f * n_fft / self._config.sample_rate)) for f in self._config.all_dtmf_freqs],
-            dtype=np.intp,
-        )
-        max_freq: float = min(self._config.sample_rate / 2, 2000)
-
-        self._line_spec, = self._ax_spec.plot(
-            self._freq_axis, np.zeros_like(self._freq_axis),
-            color="#d62728", linewidth=1.0,
-        )
-        self._ax_spec.set_xlim(0, max_freq)
-        self._ax_spec.set_ylim(0, None)
-
-        # Вертикальные линии на целевых частотах DTMF
-        colors_dtmf: List[str] = [
-            "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b",
-            "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
-        ]
-        for i, freq in enumerate(self._config.all_dtmf_freqs):
-            color = colors_dtmf[i % len(colors_dtmf)]
-            line = self._ax_spec.axvline(
-                x=freq, color=color, linestyle="--",
-                alpha=0.25, linewidth=0.8,
-            )
-            self._markers.append(line)
-
-        # Маркеры для обнаруженных частот
-        self._marker_low, = self._ax_spec.plot(
-            [], [], "o", color="gold", markersize=12,
-            label="Low freq detected", zorder=10,
-        )
-        self._marker_high, = self._ax_spec.plot(
-            [], [], "o", color="cyan", markersize=12,
-            label="High freq detected", zorder=10,
-        )
-        self._ax_spec.legend(loc="upper right", fontsize=8)
-
-        # --- Текстовые блоки ---
-        self._text_symbol = self._fig.text(
-            0.5, 0.01,
-            "Symbol: —",
-            ha="center", va="bottom",
-            fontsize=16, fontweight="bold",
-            bbox=dict(
-                boxstyle="round,pad=0.4",
-                facecolor="lightyellow", alpha=0.8,
-            ),
-            transform=self._fig.transFigure,
+        self._label_info.setText(
+            "<span style='font-size:9pt;font-family:monospace'>"
+            "RMS: 0.000 | State: IDLE</span>"
         )
 
-        self._text_rms = self._fig.text(
-            0.02, 0.01,
-            "RMS: 0.000\nState: IDLE",
-            ha="left", va="bottom",
-            fontsize=9, family="monospace",
-            transform=self._fig.transFigure,
-        )
+        self._win.show()
 
-    # ------------------------------------------------------------------
-    # Обновление данных
-    # ------------------------------------------------------------------
-    def update(
-            self,
-            audio_data: np.ndarray,
-            energies: Dict[str, float],
-            detected_symbol: Optional[str],
-            state_label: str = "IDLE",
-    ) -> None:
-        """
-        Обновить все данные для визуализации.
+        # --- Таймер ---
+        self._timer = QtCore.QTimer()
+        self._timer.timeout.connect(self._redraw)
+        self._timer.start(max(20, self._config.viz_update_ms))
 
-        Args:
-            audio_data: Аудио-чанк для осциллограммы.
-            energies: Словарь энергий {частота: значение}.
-            detected_symbol: Обнаруженный символ или None.
-            state_label: Текстовое состояние debounce.
-        """
-        with self._lock:
-            self._update_oscilloscope(audio_data)
-            self._update_spectrum(energies, detected_symbol)
-            self._detected_symbol = detected_symbol
-            self._state_label = state_label
-            # Оптимизация 5: O(1) lookup вместо O(16) цикла
-            if detected_symbol:
-                self._detected_low_freq, self._detected_high_freq = self._symbol_freqs.get(
-                    detected_symbol, (0.0, 0.0)
-                )
-            else:
-                self._detected_low_freq = 0.0
-                self._detected_high_freq = 0.0
-            # Оптимизация 6: сохраняем текстовые данные, визуальное обновление — в _animate()
-            self._text_symbol_text = (
-                f"Symbol: {self._detected_symbol}"
-                if self._detected_symbol else "Symbol: —"
-            )
-            self._text_rms_text = (
-                f"RMS: {self._rms_value:.4f}\nState: {self._state_label}"
-            )
-
-    def _update_oscilloscope(self, audio_data: np.ndarray) -> None:
-        """Обновить данные осциллограммы."""
-        if audio_data is None or len(audio_data) == 0:
-            return
-        # Храним как np.ndarray вместо list — быстрее для set_data
-        # copy=True обязателен — sounddevice может переиспользовать буфер
-        self._time_data = audio_data.astype(np.float64, copy=True)
-        self._rms_value = float(np.sqrt(
-            np.mean(np.square(self._time_data))
-        ))
-
-    def _update_spectrum(
-            self,
-            energies: Dict[str, float],
-            detected_symbol: Optional[str],
-    ) -> None:
-        """Обновить данные спектра и маркеры.
-
-        Заполняет предвычисленный self._spec_array напрямую,
-        без Python-цикла в _animate().
-        """
-        # Очищаем массив
-        self._spec_array.fill(0.0)
-        # Заполняем только те бины, где есть энергии
-        for freq_str, energy in energies.items():
-            try:
-                freq_val: float = float(freq_str)
-                idx: int = int(round(
-                    freq_val * self._config.chunk_size
-                    / self._config.sample_rate
-                ))
-                if 0 <= idx < len(self._spec_array):
-                    self._spec_array[idx] = energy
-            except (ValueError, TypeError):
-                continue
-        self._spec_data = energies  # сохраняем для отладки
-        self._detected_symbol = detected_symbol
-
-    def _update_text(self) -> None:
-        """Обновить текстовые блоки на графике.
-
-        DEPRECATED: при blit=True текстовые блоки обновляются в _animate().
-        Оставлен для обратной совместимости.
-        """
-        pass
-
-    # ------------------------------------------------------------------
-    # Callback для FuncAnimation
-    # ------------------------------------------------------------------
-    def _animate(self, frame: int) -> tuple:
-        """
-        Callback для FuncAnimation. Вызывается каждый кадр.
-
-        Args:
-            frame: Номер кадра.
-
-        Returns:
-            Список обновлённых Artist'ов (при blit=False игнорируется).
-        """
-        with self._lock:
-            # Оптимизация 4: используем предвычисленную ось
-            if self._line_osc is not None and len(self._time_data) > 0:
-                n: int = len(self._time_data)
-                self._line_osc.set_data(self._osc_t_axis[:n], self._time_data)
-
-            # Обновляем спектр
-            if self._line_spec and self._freq_axis is not None:
-                self._line_spec.set_data(self._freq_axis, self._spec_array)
-
-            # Обновляем маркеры на частотах обнаруженного символа
-            if self._marker_low and self._detected_low_freq > 0:
-                self._marker_low.set_data([self._detected_low_freq], [0.0])
-            if self._marker_high and self._detected_high_freq > 0:
-                self._marker_high.set_data([self._detected_high_freq], [0.0])
-
-            # Обновляем текстовые блоки
-            if self._text_symbol:
-                self._text_symbol.set_text(self._text_symbol_text)
-                if self._text_symbol.get_bbox_patch():
-                    facecolor = "lightgreen" if self._detected_symbol else "lightyellow"
-                    self._text_symbol.get_bbox_patch().set_facecolor(facecolor)
-
-            if self._text_rms:
-                self._text_rms.set_text(self._text_rms_text)
-
-        # При blit=False возвращаемый список игнорируется matplotlib
-        return ()
-
-    # ------------------------------------------------------------------
-    # Управление жизненным циклом
     # ------------------------------------------------------------------
     def start(self) -> None:
-        """
-        Запустить визуализацию.
-
-        Создаёт фигуру и запускает FuncAnimation.
-        """
-        logger.info("Starting visualizer")
-        self._create_figure()
-
-        self._animation = FuncAnimation(
-            self._fig,
-            self._animate,
-            interval=self._config.viz_update_ms,
-            blit=False,
-            cache_frame_data=False,
-            save_count=0,
-        )
-
-        # FuncAnimation сам обрабатывает интерактивный режим.
-        # plt.ion() НУЖЕН для корректной работы с TkAgg/Qt5Agg backend.
-        plt.ion()
-        self._fig.show()
-        logger.info("Visualizer started")
+        logger.info("Starting pyqtgraph visualizer")
+        self._running = True
+        self._create_gui()
+        logger.info("Visualizer started (exec_ will block)")
 
     def stop(self) -> None:
-        """Остановить визуализацию и закрыть окно."""
         logger.info("Stopping visualizer")
-        if self._animation is not None:
-            self._animation.event_source.stop()
-            self._animation = None
-        if self._fig is not None:
+        self._running = False
+        if self._timer is not None:
             try:
-                plt.close(self._fig)
-            except Exception as exc:
-                logger.error("Error closing figure: %s", exc)
-        logger.info("Visualizer stopped")
+                self._timer.stop()
+            except Exception:
+                pass
+            self._timer = None
+        if self._win is not None:
+            try:
+                self._win.close()
+            except Exception:
+                pass
+            self._win = None
+        # quit() вызывается из main.py.stop()
+
+    def exec_(self) -> int:
+        if self._app is None:
+            logger.error("exec_() called with no QApplication")
+            return 1
+        logger.info(">>> Entering Qt event loop")
+        code = _qt_exec(self._app)
+        logger.info("<<< Qt event loop exited with code %s", code)
+        return code
+
+    # ------------------------------------------------------------------
+    def update(
+        self,
+        audio_data: np.ndarray,
+        energies: Dict[str, float],
+        detected_symbol: Optional[str],
+        state_label: str = "IDLE",
+    ) -> None:
+        # Только числа и строки — НИКАКИХ Qt-объектов!
+        with self._lock:
+            if audio_data is not None and len(audio_data) > 0:
+                step = max(1, len(audio_data) // self._osc_n)
+                ds = audio_data[::step]
+                m = min(len(ds), self._osc_n)
+                self._osc_y[:m] = ds[:m]
+                if m < self._osc_n:
+                    self._osc_y[m:] = 0.0
+                n = len(audio_data)
+                rms = float(np.sqrt(np.dot(audio_data, audio_data) / n))
+            else:
+                self._osc_y.fill(0.0)
+                rms = 0.0
+
+            for i, f in enumerate(self._all_freqs):
+                self._bar_heights[i] = energies.get(str(f), 0.0)
+            mx = float(self._bar_heights.max())
+            if mx > 0:
+                self._bar_heights /= mx
+
+            if detected_symbol and detected_symbol in self._symbol_freqs:
+                low, high = self._symbol_freqs[detected_symbol]
+                colors = list(self._default_colors)
+                li = self._freq_to_idx.get(low)
+                hi = self._freq_to_idx.get(high)
+                if li is not None:
+                    colors[li] = "#DD8452"
+                if hi is not None:
+                    colors[hi] = "#55A868"
+                self._bar_colors = colors
+                self._symbol_text = detected_symbol
+            else:
+                self._bar_colors = list(self._default_colors)
+                self._symbol_text = "—"
+
+            self._info_text = f"RMS: {rms:.4f} | State: {state_label}"
+
+    # ------------------------------------------------------------------
+    def _redraw(self) -> None:
+        if not self._running:
+            return
+        with self._lock:
+            osc_y = self._osc_y.copy()
+            heights = self._bar_heights.copy()
+            colors = list(self._bar_colors)  # строки!
+            symbol = self._symbol_text
+            info = self._info_text
+
+        # QBrush создаётся ЗДЕСЬ — в GUI-потоке
+        self._curve_osc.setData(self._osc_x, osc_y)
+        self._bars.setOpts(
+            height=heights,
+            brushes=[pg.mkBrush(c) for c in colors],
+        )
+
+        if symbol != "—":
+            self._label_symbol.setText(
+                f"<span style='font-size:24pt;color:#2ca02c;font-weight:bold'>"
+                f"{symbol}</span>"
+            )
+        else:
+            self._label_symbol.setText(
+                "<span style='font-size:24pt;color:#888'>—</span>"
+            )
+        self._label_info.setText(
+            f"<span style='font-size:9pt;font-family:monospace'>{info}</span>"
+        )
+
+    # ------------------------------------------------------------------
+    def finalize(
+        self,
+        audio_data: np.ndarray,
+        detected: List[Tuple[float, str]],
+        sample_rate: int,
+    ) -> None:
+        """
+        Показать финальный график. НЕ вызывает exec_() повторно —
+        вместо этого показывает модальное окно, которое блокируется само.
+        """
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+        # Закрываем живое окно (если ещё открыто)
+        if self._win is not None:
+            self._win.close()
+            self._win = None
+
+        if self._app is None:
+            return
+
+        # --- Создаём окно с финальным результатом ---
+        dialog = QtWidgets.QDialog()
+        dialog.setWindowTitle("DTMF Final Result")
+        dialog.resize(1000, 800)
+        layout = QtWidgets.QVBoxLayout(dialog)
+
+        glw = pg.GraphicsLayoutWidget()
+        layout.addWidget(glw)
+
+        # Осциллограмма всего файла
+        p_osc = glw.addPlot(row=0, col=0, title="Full File Oscilloscope")
+        p_osc.setLabel("bottom", "Time (s)")
+        p_osc.setLabel("left", "Amplitude")
+        t = np.arange(len(audio_data)) / sample_rate
+        p_osc.plot(t, audio_data, pen=pg.mkPen("#1f77b4", width=0.5))
+        for t_sec, sym in detected:
+            # Вертикальная линия на месте символа
+            p_osc.addLine(
+                x=t_sec,
+                pen=pg.mkPen("#d62728", style=_DASH_LINE),
+            )
+            # Текстовая метка над линией (в координатах данных)
+            label = pg.TextItem(
+                text=sym,
+                color="#d62728",
+                anchor=(0.5, 1.0),  # якорь: середина по X, низ по Y
+            )
+            p_osc.addItem(label)
+            label.setPos(t_sec, 0.95)
+
+            # Спектр
+        p_spec = glw.addPlot(row=1, col=0, title="DTMF Frequencies — Max Energy")
+        p_spec.setYRange(0, 1.1, padding=0)
+        p_spec.getAxis("bottom").setTicks(
+            [[(i, str(f)) for i, f in enumerate(self._all_freqs)]]
+        )
+        max_energies = np.zeros(self._n_freqs, dtype=np.float64)
+        if len(audio_data) > 0:
+            n_fft = min(4096, len(audio_data))
+            chunk = audio_data[:n_fft]
+            window = np.hanning(n_fft)
+            spec = np.abs(np.fft.rfft(chunk * window)) ** 2 / np.sum(window ** 2)
+            freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+            for i, f in enumerate(self._all_freqs):
+                j = int(np.argmin(np.abs(freqs - f)))
+                max_energies[i] = float(spec[j])
+            mx = max_energies.max() if max_energies.max() > 0 else 1.0
+            max_energies /= mx
+        p_spec.addItem(
+            pg.BarGraphItem(
+                x=np.arange(self._n_freqs),
+                height=max_energies,
+                width=0.8,
+                brushes=[pg.mkBrush(c) for c in self._default_colors],
+                pen=None,
+            )
+        )
+
+        # Текст
+        if detected:
+            seq = "".join(s for _, s in detected)
+            text = f"{len(detected)} symbols — sequence: {seq}"
+            color = "lightgreen"
+        else:
+            text = "No DTMF symbols detected"
+            color = "lightyellow"
+        label = QtWidgets.QLabel(text)
+        label.setAlignment(_ALIGN_CENTER)
+        label.setStyleSheet(
+            f"background:{color};padding:6px;font-weight:bold;font-size:12pt;"
+        )
+        layout.addWidget(label)
+
+        # Модальный показ — блокируется сам, exec_() повторно НЕ нужен
+        logger.info("Showing final dialog (modal) — close window to exit")
+        _qt_exec(dialog)
+        logger.info("Final dialog closed")
 
     def __enter__(self) -> "DTMFVisualizer":
         self.start()
         return self
 
-    def finalize(
-            self,
-            audio_data: np.ndarray,
-            detected: List[Tuple[float, str]],
-            sample_rate: int,
-    ) -> None:
-        """
-        Показать финальный график с осциллограммой всего файла,
-        спектром и маркерами позиций обнаруженных символов.
-
-        Args:
-            audio_data: Полный моно-сигнал float64.
-            detected: Список кортежей (позиция_в_секундах, символ).
-            sample_rate: Частота дискретизации.
-        """
-        # ===================================================================
-        # 0. Останавливаем анимацию и закрываем старую фигуру
-        # ===================================================================
-        if self._animation is not None:
-            self._animation.event_source.stop()
-            self._animation = None
-
-        old_fig = self._fig
-        self._fig = None  # Отключаем старую фигуру
-
-        # ===================================================================
-        # 1. Создаём НОВУЮ статическую фигуру для финального отображения
-        # ===================================================================
-        fig, (ax_osc, ax_spec) = plt.subplots(
-            2, 1, figsize=(10, 8),
-        )
-        fig.tight_layout(rect=[0, 0.03, 1, 0.95])
-
-        n_symbols = len(detected)
-        duration = len(audio_data) / sample_rate
-        title = (
-            f"DTMF Analyzer — Final: {n_symbols} symbol(s) detected "
-            f"({duration:.2f}s)"
-        )
-        fig.suptitle(title, fontsize=14, fontweight="bold")
-
-        # ===================================================================
-        # 1.1 Осциллограмма — полный файл
-        # ===================================================================
-        ax_osc.set_title("Oscilloscope (Time Domain) — Full File")
-        ax_osc.set_xlabel("Time (s)")
-        ax_osc.set_ylabel("Amplitude")
-        ax_osc.grid(True, alpha=0.3)
-
-        t_axis_full = np.arange(len(audio_data), dtype=np.float64) / sample_rate
-        ax_osc.plot(t_axis_full, audio_data, color="#1f77b4", linewidth=0.5)
-        if len(audio_data) > 0:
-            ylim_max = max(1.0, np.max(np.abs(audio_data)) * 1.1)
-            ax_osc.set_ylim(-ylim_max, ylim_max)
-
-        # Вертикальные линии на позициях обнаруженных символов
-        colors_markers = [
-            "#ff0000", "#00ff00", "#0000ff", "#ff8800", "#8800ff",
-            "#008888", "#ff0088", "#88ff00", "#0088ff", "#880088",
-            "#ffff00", "#00ffff", "#ff4444", "#44ff44", "#4444ff",
-            "#ff8844", "#44ff88", "#4488ff", "#8844ff",
-        ]
-        for idx, (time_sec, symbol) in enumerate(detected):
-            color = colors_markers[idx % len(colors_markers)]
-            ax_osc.axvline(
-                x=time_sec,
-                color=color,
-                linestyle=":" if idx > 0 else "-",
-                alpha=0.6,
-                linewidth=1.0,
-            )
-            # Подпись символа
-            if idx == 0 or abs(detected[idx - 1][0] - time_sec) > 0.3:
-                ax_osc.text(
-                    time_sec,
-                    0.95,
-                    symbol,
-                    ha="center",
-                    va="bottom",
-                    fontsize=10,
-                    fontweight="bold",
-                    color=color,
-                    transform=ax_osc.get_xaxis_transform(),
-                    bbox=dict(
-                        boxstyle="round,pad=0.2",
-                        facecolor=color,
-                        alpha=0.3,
-                    ),
-                )
-
-        # ===================================================================
-        # 1.2 Спектр — расчёт по всему файлу (с оконной функцией)
-        # ===================================================================
-        ax_spec.set_title(
-            "Spectrum (Frequency Domain) — Full File FFT",
-        )
-        ax_spec.set_xlabel("Frequency (Hz)")
-        ax_spec.set_ylabel("Energy")
-        ax_spec.grid(True, alpha=0.3)
-
-        n_fft_size = max(min(self._config.fft_bins, 4096), 4096)
-        n_samples = min(len(audio_data), n_fft_size)
-        chunk = audio_data[:n_samples]
-
-        # Оконная функция Ханна
-        window = np.hanning(n_samples)
-        windowed = chunk * window
-
-        # БПФ
-        fft_result = np.fft.rfft(windowed)
-        window_energy = np.sum(window ** 2)
-        magnitudes = (np.abs(fft_result) ** 2) / window_energy
-
-        # Частотная ось
-        freq_axis = np.fft.rfftfreq(n_samples, d=1.0 / sample_rate)
-
-        # Ограничиваем частотную область (DTMF до ~2000 Гц)
-        max_freq = min(sample_rate / 2, 2000)
-        mask = freq_axis <= max_freq
-        freq_axis = freq_axis[mask]
-        magnitudes = magnitudes[mask]
-
-        # Масштабируем спектр для видимости
-        max_mag = np.max(magnitudes) if len(magnitudes) > 0 else 1.0
-        if max_mag > 0:
-            ylim_max = max(1.0, np.max(np.abs(audio_data)) * 1.1)
-            scaled_magnitudes = (magnitudes / max_mag) * (ylim_max * 0.3)
-        else:
-            scaled_magnitudes = magnitudes
-
-        spec_line, = ax_spec.plot(
-            freq_axis, scaled_magnitudes, color="#d62728", linewidth=1.0,
-        )
-        ax_spec.set_xlim(0, max_freq)
-        ax_spec.set_ylim(0, None)
-
-        # Добавляем маркеры на частотах DTMF (пунктир)
-        colors_dtmf = [
-            "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b",
-            "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
-        ]
-        for i, freq in enumerate(self._config.all_dtmf_freqs):
-            if freq <= max_freq:
-                ax_spec.axvline(
-                    x=freq, color=colors_dtmf[i % len(colors_dtmf)],
-                    linestyle="--", alpha=0.3, linewidth=0.8,
-                )
-
-        # Подсвечиваем частоты обнаруженных символов
-        if detected:
-            detected_freqs = set()
-            for _, sym in detected:
-                if sym in self._symbol_freqs:
-                    low_f, high_f = self._symbol_freqs[sym]
-                    detected_freqs.add(low_f)
-                    detected_freqs.add(high_f)
-
-            low_freqs_list = sorted(f for f in detected_freqs if f <= 1000)
-            high_freqs_list = sorted(f for f in detected_freqs if f > 1000)
-
-            if low_freqs_list:
-                ax_spec.plot(
-                    low_freqs_list, [0.0] * len(low_freqs_list),
-                    "o", color="gold", markersize=10,
-                    label="Low freq detected", zorder=10,
-                )
-            if high_freqs_list:
-                ax_spec.plot(
-                    high_freqs_list, [0.0] * len(high_freqs_list),
-                    "o", color="cyan", markersize=10,
-                    label="High freq detected", zorder=10,
-                )
-
-            ax_spec.legend(loc="upper right", fontsize=8)
-
-        # ===================================================================
-        # 1.3 Текстовый блок с деталями
-        # ===================================================================
-        if detected:
-            symbol_list = ", ".join(
-                f"{sym}@{t:.3f}s" for t, sym in detected
-            )
-            text_content = f"Total: {n_symbols} symbols\n{symbol_list}"
-            facecolor = "lightgreen"
-        else:
-            text_content = "No DTMF symbols detected"
-            facecolor = "lightyellow"
-
-        fig.text(
-            0.5, 0.01,
-            text_content,
-            ha="center", va="bottom",
-            fontsize=12, fontweight="bold",
-            bbox=dict(
-                boxstyle="round,pad=0.4",
-                facecolor=facecolor, alpha=0.8,
-            ),
-            transform=fig.transFigure,
-        )
-
-        logger.info(
-            "Finalizing: %d symbols, %.3fs duration",
-            n_symbols, duration,
-        )
-
-        # ===================================================================
-        # 2. Показываем финальный график
-        # ===================================================================
-        logger.info("Showing final plot — close window to exit")
-        plt.show(block=True)  # Block until user closes the window
-
-        # ===================================================================
-        # 3. Закрываем финальную и старую фигуры после закрытия окна
-        # ===================================================================
-        plt.close(fig)
-        if old_fig is not None:
-            try:
-                plt.close(old_fig)
-            except Exception:
-                pass
-        logger.info("Final plot closed")
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[no-untyped-def]
+    def __exit__(self, *args) -> None:
         self.stop()

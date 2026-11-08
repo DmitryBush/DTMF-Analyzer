@@ -238,15 +238,6 @@ class DTMFAnalyzer:
 
         logger.info("=" * 50)
 
-    def _on_dtmf_detected(self, symbol: str) -> None:
-        """
-        Callback при обнаружении DTMF-символа.
-
-        Args:
-            symbol: Обнаруженный символ (0-9, *, #, A-D).
-        """
-        logger.info(">>> DTMF DETECTED: '%s'", symbol)
-
     def _analysis_loop(self) -> None:
         logger.info("Analysis loop started")
         last_update = time.perf_counter()
@@ -368,15 +359,14 @@ class DTMFAnalyzer:
             self._analysis_thread.start()
 
             logger.info("DTMF Analyzer running. Press Ctrl+C to stop.")
-            while self._running and not self._shutdown_event.is_set():
-                self._shutdown_event.wait(timeout=0.05)
-                if (self._visualizer is not None
-                        and self._visualizer._fig is not None):
-                    self._visualizer._fig.canvas.flush_events()
 
-            if not self._running and not self._shutdown_event.is_set():
-                stats = self._audio.get_stats() if self._audio else {}
-                logger.error("DTMF Analyzer stopped unexpectedly! stats=%s", stats)
+            if self._visualizer is not None:
+                # Блокируемся в Qt event loop, пока не закроют окно или не Ctrl+C
+                self._visualizer.exec_()
+            else:
+                while self._running and not self._shutdown_event.is_set():
+                    self._shutdown_event.wait(timeout=0.1)
+                    self._shutdown_event.wait(timeout=0.1)
 
             # NEW: дождаться анализа и показать финальный отчёт
             if self._analysis_thread and self._analysis_thread.is_alive():
@@ -416,23 +406,28 @@ class DTMFAnalyzer:
                 logger.error("Error finalizing visualizer: %s", exc, exc_info=True)
 
     def stop(self) -> None:
-        """Остановить все компоненты и освободить ресурсы."""
         if not self._running:
             return
-
         logger.info("Stopping DTMF Analyzer...")
         self._running = False
         self._shutdown_event.set()
 
-        # Ждём поток анализа
         if self._analysis_thread and self._analysis_thread.is_alive():
             self._analysis_thread.join(timeout=2.0)
 
-        # Останавливаем компоненты
         if self._visualizer:
             self._visualizer.stop()
         if self._audio:
             self._audio.stop()
+
+        # Завершаем цикл событий Qt, если он запущен
+        try:
+            from pyqtgraph.Qt import QtWidgets
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                app.quit()
+        except Exception:
+            pass
 
         logger.info("DTMF Analyzer stopped")
 
