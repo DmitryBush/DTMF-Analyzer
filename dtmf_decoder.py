@@ -20,7 +20,6 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from audio_capture import AudioCapture
 from config import Config
 
 logger: logging.Logger = logging.getLogger("dtmf.decoder")
@@ -50,7 +49,7 @@ try:
         """
         n = len(data)
         f = len(coeffs)
-        energies = np.empty(f, dtype=np.float64)
+        energies = np.empty(f, dtype=np.float32)
         for i in prange(f):  # ← параллельно по частотам
             s_prev2 = 0.0
             s_prev1 = 0.0
@@ -113,8 +112,8 @@ class GoertzelDecoder(BaseDecoder):
         # Предвычисляем cos/sin-матрицы (F, N) один раз при старте.
         # X_k = sum(x[n] * exp(-j*2π*k*n/N))
         # real = sum(x[n]*cos(2π*k*n/N)),  imag = -sum(x[n]*sin(2π*k*n/N))
-        freqs = np.array(self._all_freqs, dtype=np.float64)
-        n = np.arange(self._N, dtype=np.float64)
+        freqs = np.array(self._all_freqs, dtype=np.float32)
+        n = np.arange(self._N, dtype=np.float32)
         angles = 2.0 * np.pi * np.outer(freqs, n) / self._fs  # (F, N) — точные частоты
 
         # ascontiguousarray — обязательно для быстрого BLAS-пути
@@ -130,11 +129,11 @@ class GoertzelDecoder(BaseDecoder):
 
     def process_frame(self, data: np.ndarray) -> Dict[str, float]:
         # Приводим к float64 один раз (BLAS ждёт float64)
-        if data.dtype != np.float64:
-            data = data.astype(np.float64, copy=False)
+        if data.dtype != np.float32:
+            data = data.astype(np.float32, copy=False)
 
-        real = self._cos_mat @ data       # (F,)
-        imag = self._sin_mat @ data       # (F,)
+        real = self._cos_mat @ data  # (F,)
+        imag = self._sin_mat @ data  # (F,)
         energies = real * real + imag * imag
 
         return {key: float(energies[i]) for i, key in enumerate(self._freq_keys)}
@@ -147,7 +146,7 @@ class GoertzelDecoder(BaseDecoder):
         """Fallback: vectorized Goertzel через NumPy convolution."""
         n = len(data)
         f = len(coeffs)
-        energies = np.empty(f, dtype=np.float64)
+        energies = np.empty(f, dtype=np.float32)
 
         for i in range(f):
             coeff = coeffs[i]
@@ -157,7 +156,7 @@ class GoertzelDecoder(BaseDecoder):
             s_prev2 = 0.0
             s_prev1 = 0.0
             # Векторизуем через scan-подобный подход
-            s = np.zeros(n + 2, dtype=np.float64)
+            s = np.zeros(n + 2, dtype=np.float32)
             s[0] = 0.0
             s[1] = 0.0
             for j in range(n):
@@ -196,11 +195,11 @@ class FFTDecoder(BaseDecoder):
         self._config: Config = config
         self._N: int = config.chunk_size
         self._fs: int = config.sample_rate
-        self._window: np.ndarray = np.hanning(self._N).astype(np.float64)
+        self._window: np.ndarray = np.hanning(self._N).astype(np.float32)
 
         # Предвычисление: индексы бинов для всех 8 частот DTMF
         self._freq_bins: np.ndarray = np.fft.rfftfreq(self._N, d=1.0 / self._fs)
-        target_freqs: np.ndarray = np.array(config.all_dtmf_freqs, dtype=np.float64)
+        target_freqs: np.ndarray = np.array(config.all_dtmf_freqs, dtype=np.float32)
         # Находим ближайший бин для каждой целевой частоты
         # searchsorted даёт индекс вставки, корректируем на ближайший бин
         insert_idx = np.searchsorted(self._freq_bins, target_freqs)
@@ -232,7 +231,7 @@ class FFTDecoder(BaseDecoder):
         Returns:
             Словарь {frequency_str: energy}.
         """
-        data_f64: np.ndarray = data.astype(np.float64)
+        data_f64: np.ndarray = data.astype(np.float32)
 
         # Применяем оконную функцию Ханна
         # np.hann доступен в numpy >= 1.10, но в некоторых сборках только np.hanning
@@ -370,7 +369,7 @@ class DTMFDetector:
             RMS сохраняется в свойство last_rms.
         """
         # 1. Проверка энергии (отсечение тишины) — ОДИН РАЗ
-        data64 = data if data.dtype == np.float64 else data.astype(np.float64, copy=False)
+        data64 = data if data.dtype == np.float32 else data.astype(np.float32, copy=False)
         rms: float = float(np.sqrt(np.mean(data64 * data64)))
         self._last_rms = rms
         if rms < self._config.energy_threshold:

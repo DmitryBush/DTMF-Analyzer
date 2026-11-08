@@ -119,7 +119,7 @@ class AudioCapture:
             if not self._buffer:
                 return None
             chunk = self._buffer.popleft()
-            return chunk.astype(np.float64, copy=False)
+            return chunk.astype(np.float32, copy=False)
 
     def get_history(self) -> np.ndarray:
         """
@@ -127,7 +127,7 @@ class AudioCapture:
         """
         with self._lock:
             if not self._history:
-                return np.array([], dtype=np.float64)
+                return np.array([], dtype=np.float32)
             return np.concatenate(list(self._history), axis=0)
 
     def get_stats(self) -> dict:
@@ -244,7 +244,7 @@ class AudioCapture:
 
     @staticmethod
     def compute_rms(data: np.ndarray) -> float:
-        return float(np.sqrt(np.mean(np.square(data.astype(np.float64)))))
+        return float(np.sqrt(np.mean(np.square(data.astype(np.float32)))))
 
     @staticmethod
     def is_silent(data: np.ndarray, threshold: float) -> bool:
