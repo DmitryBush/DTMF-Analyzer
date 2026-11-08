@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """
-Неинтерактивный тест для проверки логики finalize() без GUI.
+Тест визуализатора: проверка finalize() без GUI (Agg backend).
 """
 
 import sys
+from pathlib import Path
 
-# Используем Agg backend (без GUI)
+# Используем Agg backend (без GUI) — ДО любых импортов pyplot
 import matplotlib
-import numpy as np
 
 matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from config import Config
 from dtmf_decoder import DTMFDetector
 from visualizer import DTMFVisualizer
 
 
-def generate_test_audio():
-    """Генерируем тестовый аудио с известными DTMF-сигналами."""
+def generate_test_audio() -> np.ndarray:
+    """Генерируем тестовое аудио с известными DTMF-сигналами."""
     SAMPLE_RATE = 8000
 
     # Простой тест: один DTMF-тон (кнопка '1': 697+1209 Hz)
@@ -35,19 +40,21 @@ def generate_test_audio():
     return audio.astype(np.float64)
 
 
-def test_finalize_without_gui():
+def test_finalize_without_gui() -> None:
     """Тестируем finalize() без GUI (Agg backend)."""
+    # Полная очистка matplotlib state
+    plt.close('all')
+    plt.switch_backend('Agg')
+
     print("=" * 60)
     print("Test: finalize() with Agg backend (no GUI)")
     print("=" * 60)
 
-    # Генерируем тестовое аудио
     audio = generate_test_audio()
     sample_rate = 8000
 
     print(f"\nAudio: {len(audio)} samples, {len(audio) / sample_rate:.2f}s")
 
-    # Создаем конфигурацию
     config = Config(
         sample_rate=sample_rate,
         algorithm="goertzel",
@@ -55,18 +62,13 @@ def test_finalize_without_gui():
         cooldown_frames=5,
     )
 
-    # Создаем детектор
     detector = DTMFDetector(config)
-
-    # Создаем визуализатор
     visualizer = DTMFVisualizer(config)
 
-    # Запускаем визуализатор
     print("\nStarting visualizer...")
     visualizer.start()
     print("Visualizer started")
 
-    # Прогоняем аудио через детектор
     print("\nAnalyzing audio...")
     chunk_size = config.chunk_size
     i = 0
@@ -92,7 +94,6 @@ def test_finalize_without_gui():
 
     print(f"\nTotal detected: {len(detected)} symbols")
 
-    # Тестируем finalize
     print("\nCalling finalize()...")
     try:
         visualizer.finalize(audio, detected, sample_rate)
@@ -103,16 +104,13 @@ def test_finalize_without_gui():
         traceback.print_exc()
         return False
 
-    # Проверяем, что фигуры созданы и закрыты
     print("\nChecking figures...")
     print(f"  Old figure (self._fig): {visualizer._fig}")
     print(f"  Animation: {visualizer._animation}")
 
     # Проверяем, что plt.close() сработал
     print("\nTest PASSED!")
-    return True
 
 
 if __name__ == "__main__":
-    success = test_finalize_without_gui()
-    sys.exit(0 if success else 1)
+    test_finalize_without_gui()

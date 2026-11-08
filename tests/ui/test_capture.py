@@ -1,52 +1,45 @@
+#!/usr/bin/env python3
 """
-Тест: анализ DTMF без GUI (только аудио + логирование).
+Быстрый тест: захват аудио без GUI для проверки диагностики.
 """
 
-import logging
 import time
 
 from audio_capture import AudioCapture
 from config import Config
-from dtmf_decoder import DTMFDetector
-
-logging.basicConfig(level=logging.INFO)
 
 
 def main():
     print("=" * 60)
-    print("DTMF Analysis Test (no GUI)")
+    print("Audio Capture Test (no GUI)")
     print("=" * 60)
 
     config = Config(input_device=0)
     ac = AudioCapture(config)
-    detector = DTMFDetector(config)
 
     print(f"\nStarting capture on device {config.input_device}...")
     print("Speak into the microphone now!\n")
 
     ac.start()
 
-    # Захватываем 20 секунд
     start = time.time()
-    detected = 0
+    frame_count = 0
     last_stats = time.time()
 
     try:
-        while time.time() - start < 20:
+        while time.time() - start < 15:
             chunk = ac.get_chunk()
             if chunk is not None:
-                symbol = detector.detect(chunk)
-                if symbol:
-                    detected += 1
-                    print(f"  DTMF detected: {symbol} (total: {detected})")
+                frame_count += 1
 
             now = time.time()
-            if now - last_stats >= 5.0:
+            if now - last_stats >= 2.0:
                 stats = ac.get_stats()
+                elapsed = now - start
                 print(
-                    f"Time: {now - start:6.1f}s | Frames: {stats['frames']:5d} | "
+                    f"Time: {elapsed:6.1f}s | Frames: {stats['frames']:5d} | "
                     f"FPS: {stats['fps']:6.1f} | Xruns: {stats['xruns']:3d} | "
-                    f"Running: {ac._running} | Detected: {detected}"
+                    f"Buffer: {stats['buffer_size']}"
                 )
                 last_stats = now
 
@@ -55,18 +48,25 @@ def main():
     except KeyboardInterrupt:
         print("\nInterrupted by user")
 
+    print(f"\nBefore stop: running={ac._running}, frames={ac._frame_count}")
+
     ac.stop()
 
-    # Финальная статистика
     stats = ac.get_stats()
     print("\n" + "=" * 60)
     print("FINAL STATISTICS:")
     print(f"  Duration: {stats['elapsed_seconds']:.1f} seconds")
     print(f"  Frames processed: {stats['frames']}")
     print(f"  Average FPS: {stats['fps']:.1f}")
-    print(f"  Xruns: {stats['xruns']}")
-    print(f"  DTMF symbols detected: {detected}")
+    print(f"  Xruns (overruns): {stats['xruns']}")
+    print(f"  Buffer size: {stats['buffer_size']}")
+    print(f"  History size: {stats['history_size']}")
     print("=" * 60)
+
+    if stats['xruns'] > 0:
+        print("\nWARNING: Xruns detected! Try --chunk-size 512")
+    else:
+        print("\nOK: No xruns detected")
 
 
 if __name__ == "__main__":

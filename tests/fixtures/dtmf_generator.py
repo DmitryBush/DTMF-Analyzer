@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """
 Генерация тестового WAV-файла с DTMF-сигналами для проверки визуализации.
+
+Запуск: python tests/fixtures/dtmf_generator.py
 """
+
+import sys
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+
+# Добавляем корень проекта в путь для импорта Config (если нужен)
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 # Частоты DTMF
 ROW_FREQS = [697, 770, 852, 941]
@@ -23,7 +31,6 @@ SILENCE_DURATION = 0.05  # 50ms silence between tones
 
 def generate_dtmf_tone(key: str, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Генерировать один DTMF-тон."""
-    # Найти частоты для ключа
     row = None
     col = None
     for i, r in enumerate(DTMF_KEYS):
@@ -41,7 +48,6 @@ def generate_dtmf_tone(key: str, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     f1 = ROW_FREQS[row]
     f2 = COL_FREQS[col]
 
-    # Генерация тона
     t = np.arange(int(DURATION_PER_TONE * sample_rate)) / sample_rate
     tone = 0.5 * np.sin(2 * np.pi * f1 * t) + 0.5 * np.sin(2 * np.pi * f2 * t)
 
@@ -49,14 +55,13 @@ def generate_dtmf_tone(key: str, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
 
 
 def generate_dtmf_sequence(sequence: str, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
-    """Генерировать WAV с последовательностью DTMF-сигналов."""
+    """Генерировать массив с последовательностью DTMF-сигналов."""
     samples = []
 
     for i, key in enumerate(sequence):
         tone = generate_dtmf_tone(key, sample_rate)
         samples.append(tone)
 
-        # Добавляем тишину между тонами (кроме последнего)
         if i < len(sequence) - 1:
             silence = np.zeros(int(SILENCE_DURATION * sample_rate))
             samples.append(silence)
@@ -66,11 +71,9 @@ def generate_dtmf_sequence(sequence: str, sample_rate: int = SAMPLE_RATE) -> np.
 
 
 if __name__ == "__main__":
-    # Генерируем последовательность
     sequence = "123*456#789A0B#"
     audio = generate_dtmf_sequence(sequence)
 
-    # Сохраняем в WAV
     output_path = "test_dtmf.wav"
     sf.write(output_path, audio, SAMPLE_RATE, subtype='PCM_16')
 
