@@ -104,7 +104,6 @@ class DTMFVisualizer:
 
         # Текстовые данные
         self._text_symbol_text: str = "Symbol: —"
-        self._text_rms_text: str = "RMS: 0.000\nState: IDLE"
 
         plt.rcParams.update({
             "font.size": 10,
@@ -124,15 +123,10 @@ class DTMFVisualizer:
         )
 
         self._fig.tight_layout(rect=[0, 0.06, 1, 0.95], h_pad=2.5)
-        self._fig.suptitle(
-            "DTMF Analyzer — Real-time Signal Analysis",
-            fontsize=14, fontweight="bold",
-        )
 
         # --- 1. Осциллограмма ---
-        self._ax_osc.set_title("Oscilloscope (Time Domain)")
-        self._ax_osc.set_xlabel("Time (samples)")
-        self._ax_osc.set_ylabel("Amplitude")
+        self._ax_osc.set_xlabel("Время (с)")
+        self._ax_osc.set_ylabel("Амплитуда")
         self._ax_osc.grid(True, alpha=0.3)
 
         n_osc: int = self._config.chunk_size
@@ -145,7 +139,7 @@ class DTMFVisualizer:
         self._ax_osc.set_ylim(-1.1, 1.1)
 
         # --- 2. Столбчатая диаграмма DTMF Energy ---
-        self._ax_spec.set_title("DTMF Energy")
+        self._ax_spec.set_title("DTMF частоты")
         x_pos = np.arange(self._n_freqs)
         bar_colors = [
             _COLOR_LOW_BASE if f in self._config.low_freqs else _COLOR_HIGH_BASE
@@ -225,11 +219,8 @@ class DTMFVisualizer:
                 self._detected_high_freq = 0
 
             self._text_symbol_text = (
-                f"Symbol: {self._detected_symbol}"
-                if self._detected_symbol else "Symbol: —"
-            )
-            self._text_rms_text = (
-                f"RMS: {self._rms_value:.4f}\nState: {self._state_label}"
+                f"Символ: {self._detected_symbol}"
+                if self._detected_symbol else "Символ: —"
             )
 
     def _update_oscilloscope(self, audio_data: np.ndarray) -> None:
@@ -300,8 +291,7 @@ class DTMFVisualizer:
                     facecolor = "lightgreen" if self._detected_symbol else "lightyellow"
                     self._text_symbol.get_bbox_patch().set_facecolor(facecolor)
 
-            if self._text_rms:
-                self._text_rms.set_text(self._text_rms_text)
+
 
         return ()
 
@@ -366,15 +356,14 @@ class DTMFVisualizer:
         n_symbols = len(detected)
         duration = len(audio_data) / sample_rate if sample_rate else 0.0
         title = (
-            f"DTMF Analyzer — Final: {n_symbols} symbol(s) detected "
+            f"Определено: {n_symbols} символов "
             f"({duration:.2f}s)"
         )
         fig.suptitle(title, fontsize=14, fontweight="bold")
 
         # --- 1. Осциллограмма всего файла ---
-        ax_osc.set_title("Oscilloscope (Time Domain) — Full File")
-        ax_osc.set_xlabel("Time (s)")
-        ax_osc.set_ylabel("Amplitude")
+        ax_osc.set_xlabel("Время (с)")
+        ax_osc.set_ylabel("Амплитуда")
         ax_osc.grid(True, alpha=0.3)
 
         t_axis_full = np.arange(len(audio_data), dtype=np.float32) / sample_rate
@@ -415,7 +404,7 @@ class DTMFVisualizer:
                 )
 
         # --- 2. Столбчатая диаграмма DTMF Energy по файлу ---
-        ax_spec.set_title("DTMF Energy")
+        ax_spec.set_title("DTMF частоты")
         x_pos = np.arange(self._n_freqs)
         bar_colors = [
             _COLOR_LOW_BASE if f in self._config.low_freqs else _COLOR_HIGH_BASE
@@ -454,10 +443,10 @@ class DTMFVisualizer:
         # --- 3. Текстовый блок с деталями ---
         if detected:
             symbol_list = ", ".join(f"{sym}@{t:.2f}s" for t, sym in detected)
-            text_content = f"Total: {n_symbols} symbols | {symbol_list}"
+            text_content = f"Всего: {n_symbols} символов | {symbol_list}"
             facecolor = "lightgreen"
         else:
-            text_content = "No DTMF symbols detected"
+            text_content = "Не распознан ни один DTMF сигнал"
             facecolor = "lightyellow"
 
         fig.text(
@@ -472,7 +461,7 @@ class DTMFVisualizer:
             transform=fig.transFigure,
         )
 
-        logger.info("Showing final plot — close window to exit")
+        logger.info("Выведен график")
         plt.show(block=True)
 
         plt.close(fig)
@@ -481,7 +470,6 @@ class DTMFVisualizer:
                 plt.close(old_fig)
             except Exception:
                 pass
-        logger.info("Final plot closed")
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.stop()

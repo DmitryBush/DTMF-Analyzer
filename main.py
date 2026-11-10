@@ -82,7 +82,7 @@ class DTMFAnalyzer:
                 step=self._step,
             )
             logger.info(
-                "Loaded file: %.2fs @ %d Hz",
+                "Загружен файл: %.2fs @ %d Hz",
                 self._audio.duration_seconds,
                 self._audio.sample_rate,
             )
@@ -98,7 +98,7 @@ class DTMFAnalyzer:
             self._visualizer = None
             logger.info("Headless mode: visualizer disabled")
 
-        logger.info(
+        logger.debug(
             "Components initialized: algorithm=%s, sample_rate=%d, chunk_size=%d",
             self._config.algorithm,
             self._config.sample_rate,
@@ -106,7 +106,7 @@ class DTMFAnalyzer:
         )
 
     def _on_dtmf_detected(self, symbol: str) -> None:
-        logger.info(">>> DTMF DETECTED: '%s'", symbol)
+        logger.info(">>> DTMF сигнал обнаружен! - '%s'", symbol)
         if self._file_mode:
             step = self._audio._step if self._audio else self._config.chunk_size
             time_sec = (self._frame_counter * step) / self._config.sample_rate
@@ -142,13 +142,11 @@ class DTMFAnalyzer:
         blocksize = self._config.chunk_size
 
         logger.info("=" * 50)
-        logger.info("AUDIO DEVICE TEST")
-        logger.info("  Device: %s", dev["name"][:50])
-        logger.info("  Device ID: %d", device_id)
-        logger.info("  Sample rate: %d Hz", sample_rate)
+        logger.info("Тест аудиоустройств")
+        logger.info("  Устройство: %s", dev["name"][:50])
+        logger.info("  ID устройства: %d", device_id)
+        logger.info("  Частота дискретезации: %d Hz", sample_rate)
         logger.info("  Block size: %d", blocksize)
-        logger.info("  Recording for 2 seconds...")
-        logger.info("  Speak into the microphone now!")
         logger.info("=" * 50)
 
         # Тест с подсчётом RMS
@@ -183,19 +181,19 @@ class DTMFAnalyzer:
             stream.close()
 
             # Анализируем результаты
-            logger.info("  Frames received: %d", frame_count[0])
-            logger.info("  RMS data points: %d", len(rms_values))
+            logger.debug("  Frames received: %d", frame_count[0])
+            logger.debug("  RMS data points: %d", len(rms_values))
 
             if rms_values:
                 avg_rms = np.mean(rms_values)
                 max_rms = max(rms_values)
-                logger.info("  Average RMS: %.4f", avg_rms)
-                logger.info("  Max RMS: %.4f", max_rms)
-                logger.info("  Energy threshold: %.4f", self._config.energy_threshold)
+                logger.debug("  Average RMS: %.4f", avg_rms)
+                logger.debug("  Max RMS: %.4f", max_rms)
+                logger.debug("  Energy threshold: %.4f", self._config.energy_threshold)
 
                 if max_rms > 0.01:
-                    logger.info("  Status: OK - Signal detected (microphone works)")
-                    logger.info(
+                    logger.debug("  Status: OK - Signal detected (microphone works)")
+                    logger.debug(
                         "  Threshold: %.4f | Your signal: %.4f"
                         " - ready for DTMF detection",
                         self._config.energy_threshold,
@@ -205,7 +203,7 @@ class DTMFAnalyzer:
                     logger.warning(
                         "  Status: WEAK SIGNAL - Speak louder or move mic closer"
                     )
-                    logger.info(
+                    logger.debug(
                         "  Threshold: %.4f | Your signal: %.4f",
                         self._config.energy_threshold,
                         max_rms,
@@ -290,11 +288,10 @@ class DTMFAnalyzer:
                     else:
                         stats = self._audio.get_stats() if self._audio else {}
                         logger.info(
-                            "Audio: %.1fs | %d frames | %.1f fps | %d xruns",
+                            "Аудио: %.1fs | %d кадров | %.1f fps",
                             stats.get("elapsed_seconds", 0),
                             stats.get("frames", 0),
                             stats.get("fps", 0),
-                            stats.get("xruns", 0),
                         )
                     last_stats = now
 
@@ -302,7 +299,6 @@ class DTMFAnalyzer:
                 logger.error("Error in analysis loop: %s", exc)
                 time.sleep(0.1)
 
-        logger.info("Analysis loop stopped")
         self._shutdown_event.set()
 
     def _signal_handler(self, signum, frame) -> None:  # type: ignore[no-untyped-def]
@@ -326,12 +322,8 @@ class DTMFAnalyzer:
         """
         logger.info("=" * 60)
         logger.info("DTMF Analyzer starting")
-        logger.info("  Algorithm: %s", self._config.algorithm)
-        logger.info("  Sample rate: %d Hz", self._config.sample_rate)
-        logger.info("  Chunk size: %d", self._config.chunk_size)
-        logger.info("  Energy threshold: %.4f", self._config.energy_threshold)
-        logger.info("  Debounce frames: %d", self._config.debounce_frames)
-        logger.info("  Cooldown frames: %d", self._config.cooldown_frames)
+        logger.info("  Алгоритм: %s", self._config.algorithm)
+        logger.info("  Частота дискретизации: %d Hz", self._config.sample_rate)
         logger.info("=" * 60)
 
         # Настраиваем обработчики сигналов
@@ -357,7 +349,7 @@ class DTMFAnalyzer:
             )
             self._analysis_thread.start()
 
-            logger.info("DTMF Analyzer running. Press Ctrl+C to stop.")
+            logger.debug("DTMF Analyzer запущен")
             while self._running and not self._shutdown_event.is_set():
                 self._shutdown_event.wait(timeout=0.05)
                 if (self._visualizer is not None
@@ -383,16 +375,16 @@ class DTMFAnalyzer:
     def _show_final_results(self) -> None:
         """Печать последовательности и показ финального статического графика."""
         print("\n" + "=" * 60)
-        print("DETECTED DTMF SYMBOLS:")
+        print("Обнаружен DTMF сигнал:")
         print("=" * 60)
         if self._detected_symbols:
             for time_sec, symbol in self._detected_symbols:
                 print(f"  [{time_sec:8.3f}s] '{symbol}'")
             sequence = "".join(s for _, s in self._detected_symbols)
             print("=" * 60)
-            print(f"Sequence: {sequence}")
+            print(f"Последовательность: {sequence}")
         else:
-            print("  No DTMF symbols detected.")
+            print("  Не обнаружено DTMF сигналов.")
         print("=" * 60)
 
         if self._visualizer is not None and self._audio is not None:
@@ -424,7 +416,7 @@ class DTMFAnalyzer:
         if self._audio:
             self._audio.stop()
 
-        logger.info("DTMF Analyzer stopped")
+        logger.info("DTMF Analyzer остановлен")
 
 
 # ---------------------------------------------------------------------------

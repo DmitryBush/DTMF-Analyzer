@@ -48,7 +48,7 @@ class Config:
     22050, 32000, 44100, 48000. Для DTMF минимум 8000 (Найквист 4000 > 1633)."""
 
     # --- Визуализация (RPi-friendly tunables) ---
-    viz_update_ms: int = 50
+    viz_update_ms: int = 16
     """Интервал между кадрами анимации, мс. Desktop: 50, RPi: 100."""
 
     viz_figsize: Tuple[float, float] = (8.0, 6.0)
@@ -68,7 +68,7 @@ class Config:
     """
 
     # --- Алгоритм ---
-    algorithm: str = "goertzel"
+    algorithm: str = "fft"
     """Метод детектирования: 'goertzel' или 'fft'."""
 
     # --- Частоты DTMF ---
