@@ -25,10 +25,12 @@ from typing import Optional
 
 import numpy as np
 
+from analysis_view import AnalysisView
 from audio_capture import AudioCapture
 from config import Config
 from dtmf_decoder import DTMFDetector
 from file_source import FileSource, get_wav_sample_rate
+from single_shot import SingleShotController
 from visualizer import DTMFVisualizer
 
 logger: logging.Logger = logging.getLogger("dtmf.main")
@@ -516,6 +518,30 @@ def parse_args() -> argparse.Namespace:
         default="INFO",
         help="Logging level",
     )
+
+    # --- Однократный захват (--once) ---
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Single-shot mode: capture first DTMF symbol and show detailed report",
+    )
+    parser.add_argument(
+        "--trigger",
+        choices=["dtmf", "manual", "level"],
+        default="dtmf",
+        help="Capture trigger: 'dtmf' (first DTMF), 'level' (RMS > threshold), 'manual' (key press)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Max listening time in single-shot mode (seconds)",
+    )
+    parser.add_argument(
+        "--save-report",
+        action="store_true",
+        help="Save report (PNG + WAV + JSON) in single-shot mode",
+    )
     return parser.parse_args()
 
 
@@ -592,6 +618,72 @@ def main() -> None:
         object.__setattr__(config, "viz_dpi", 80)
         print("[--pi] Visualizer: 10 FPS, 6x4\", 80 DPI", file=sys.stderr)
 
+    # --- Однократный захват ---
+    if args.once:
+        if args.file:
+            print("ERROR: --once mode requires microphone only. Use without --file.",
+                  file=sys.stderr)
+            sys.exit(1)
+
+        # Применяем новые поля Config
+        object.__setattr__(config, "once_mode", True)
+        object.__setattr__(config, "trigger", args.trigger)
+        object.__setattr__(config, "capture_timeout", args.timeout)
+        object.__setattr__(config, "save_report", args.save_report)
+        object.__setattr__(config, "report_dir", "reports")
+
+        # Создаём аудио-захват
+        audio_capture = AudioCapture(config)
+        audio_capture.start()
+
+        # Создаём детектор
+        detector = DTMFDetector(config)
+
+        # Запускаем контроллер однократного захвата
+        controller = SingleShotController(config, audio_capture, detector)
+        symbol = controller.run()
+
+        if symbol is not None and controller.captured_frame is not None:
+            # Показываем отчёт
+            view = AnalysisView(
+                cfg=config,
+                context_data=controller.captured_frame,
+                frame_data=controller.captured_frame[-config.chunk_size:],
+                meta=controller.captured_meta or {},
+                device_name=audio_capture._config.input_device or "default",
+            )
+            view.show()
+
+            # Ожидание клавиши
+            key = view.wait_for_key()
+            if key in ('s', 'S'):
+                saved_path = view.save_report(config.report_dir)
+                print(f"Report saved to: {saved_path}", file=sys.stderr)
+            elif key in ('r', 'R'):
+                # Перезахват
+                controller.rearm()
+                new_symbol = controller.run()
+                if new_symbol is not None and controller.captured_frame is not None:
+                    view = AnalysisView(
+                        cfg=config,
+                        context_data=controller.captured_frame,
+                        frame_data=controller.captured_frame[-config.chunk_size:],
+                        meta=controller.captured_meta or {},
+                        device_name=audio_capture._config.input_device or "default",
+                    )
+                    view.show()
+                    key2 = view.wait_for_key()
+                    if key2 in ('s', 'S'):
+                        saved_path = view.save_report(config.report_dir)
+                        print(f"Report saved to: {saved_path}", file=sys.stderr)
+            print(f"\nDetected symbol: '{symbol}'", file=sys.stderr)
+        else:
+            print("No DTMF symbol detected within timeout.", file=sys.stderr)
+
+        audio_capture.stop()
+        return
+
+    # --- Обычный режим ---
     analyzer = DTMFAnalyzer(
         config,
         file_path=args.file,

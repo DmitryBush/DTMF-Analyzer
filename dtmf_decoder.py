@@ -19,6 +19,7 @@ from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from numpy.typing import NDArray
 
 from config import Config
 
@@ -313,6 +314,8 @@ class DTMFDetector:
         self._last_energies: Dict[str, float] = {}
         # Последнее вычисленное RMS (не нужно вычислять повторно)
         self._last_rms: float = 0.0
+        # Метаданные последнего кадра для однократного захвата
+        self._last_meta: Dict = {}
 
         # Предвычисленный reverse-маппинг: {symbol: (low_freq, high_freq)}
         self._reverse_symbols: Dict[str, Tuple[int, int]] = {}
@@ -442,6 +445,18 @@ class DTMFDetector:
 
         # 8. Debounce-машина состояний
         result = self._process_debounce(symbol)
+
+        # Заполняем метаданные последнего кадра
+        self._last_meta = {
+            "symbol": result,
+            "rms": rms,
+            "energies": energies,
+            "low_freq": max_low,
+            "high_freq": max_high,
+            "twist_db": twist_db,
+            "margin_db": min(low_peak_ratio, high_peak_ratio),
+            "peak_bins": [max_low, max_high],
+        }
         return result
 
     def _process_debounce(self, symbol: str) -> Optional[str]:
@@ -532,6 +547,51 @@ class DTMFDetector:
     def reverse_symbols(self) -> Dict[str, Tuple[int, int]]:
         """Предвычисленный reverse-маппинг: symbol → (low_freq, high_freq)."""
         return self._reverse_symbols
+
+    @property
+    def last_meta(self) -> Dict:
+        """
+        Метаданные последнего обработанного кадра.
+
+        Содержит:
+            symbol: обнаруженный символ или None
+            rms: RMS значение кадра
+            energies: энергии всех 16 частот
+            low_freq: частота победителя низкой группы (Гц)
+            high_freq: частота победителя высокой группы (Гц)
+            twist_db: разница энергий двух тонов (дБ)
+            margin_db: превышение победителя над вторым местом (дБ)
+            peak_bins: индексы бинов победителей
+        """
+        return self._last_meta
+
+    def get_spectrum(
+            self, frame: np.ndarray
+    ) -> Tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """
+        Вычислить однополосный амплитудный спектр кадра.
+
+        Использует РПФ (rfft) с оконной функцией Ханна и нормализацию
+        в децибелах относительно единицы.
+
+        Args:
+            frame: Аудио-кадр (mono, float32/float64).
+
+        Returns:
+            Кортеж (freqs, mag_db), где:
+                freqs — массив частот (Гц), len == N//2+1
+                mag_db — спектр в дБ, len == N//2+1
+        """
+        N: int = len(frame)
+        data: np.ndarray = frame.astype(np.float64, copy=False)
+        window: np.ndarray = np.hanning(N)
+        windowed: np.ndarray = data * window
+        X: np.ndarray = np.fft.rfft(windowed)
+        freqs: np.ndarray = np.fft.rfftfreq(N, d=1.0 / self._config.sample_rate)
+        # Нормализация: |X|/(N/2), защита от log(0)
+        mag: np.ndarray = np.abs(X) / (N / 2.0 + 1e-12)
+        mag_db: np.ndarray = 20.0 * np.log10(mag + 1e-12)
+        return freqs, mag_db
 
 
 # ---------------------------------------------------------------------------
