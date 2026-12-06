@@ -245,6 +245,8 @@ def parse_args() -> argparse.Namespace:
         description="DTMF Analyzer — детектор и кодер DTMF",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--file", type=str, default=None, help="Анализ WAV вместо микрофона")
+    p.add_argument("--report", action="store_true",
+                   help="Файловый режим: отчёт AnalysisView по каждому символу вместо живого графика")
     p.add_argument("--realtime-factor", type=float, default=1.0)
     p.add_argument("--step", type=int, default=None, help="Шаг между кадрами (перекрытие)")
     p.add_argument("--no-gui", action="store_true", help="Без окна matplotlib")
@@ -359,6 +361,24 @@ def main() -> None:
     if args.gen or args.gen_sine is not None or args.gen_all:
         _generate(args)
         return
+    # ↓ ДОБАВИТЬ: файловый режим с новым отчётом делегируем analyze_file.py
+    if args.file and args.report:
+        from analyze_file import main as analyze_file_main
+        argv = [args.file,
+                "--algorithm", args.algorithm,
+                "--chunk-size", str(args.chunk_size),
+                "--log-level", args.log_level]
+        if args.step:
+            argv += ["--step", str(args.step)]
+        if args.threshold is not None:
+            argv += ["--threshold", str(args.threshold)]
+        if args.no_gui:
+            argv += ["--no-gui"]
+        if args.pi:
+            argv += ["--pi"]
+        if args.save_report:
+            argv += ["--save-all"]
+        sys.exit(analyze_file_main(argv))
 
     sample_rate = args.sample_rate
     if args.file:

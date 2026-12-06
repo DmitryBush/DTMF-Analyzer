@@ -1,3 +1,21 @@
+# сначала синусоида (эталоны из генератора)
+python analyze_file.py signals/sine_1000.wav
+python analyze_file.py signals/sine_697.wav --zoom-ms 5
+
+# вся последовательность: листаем символы клавишей R
+python analyze_file.py signals/dtmf_all.wav
+
+# сразу все отчёты в PNG для записки (16 символов × 4 графика), без окон
+python analyze_file.py signals/dtmf_all.wav --save-all --no-gui --report-dir reports
+
+# то же через main.py
+python main.py --file signals/dtmf_all.wav --report --save-report --no-gui
+
+# запись с акустического канала RPi
+python analyze_file.py rec_rpi.wav --step 128 --pi
+
+---
+
 Как крутить под препода
 ```bash
 python main.py --once --save-report            # меню устройств → захват → 4 окна
