@@ -1,37 +1,40 @@
 """
-Контроллер однократного захвата DTMF-сигнала (--once).
+Контроллер однократного захвата DTMF (--once).
 
-Машина состояний:
-    INIT → LISTENING → CAPTURED → FROZEN → [R] → LISTENING
+INIT -> LISTENING -> CAPTURED -> FROZEN -> [R] -> LISTENING
 
-Использование:
-    >>> from single_shot import SingleShotController
-    >>> ctrl = SingleShotController(cfg, source, detector, view)
-    >>> ctrl.run()  # blocks until capture or timeout
+Что изменилось:
+  * шумовой пол реально используется (адаптивный RMS-порог детектора);
+  * аналитический кадр ВЫБИРАЕТСЯ внутри контекста (максимум энергии DTMF),
+    а не берётся «последний чанк», который часто оказывается паузой;
+  * метаданные пересчитываются по выбранному кадру -> цифры в отчёте
+    совпадают с картинкой;
+  * rearm() только сбрасывает состояние (раньше сам запускал второй цикл);
+  * ручной триггер реализован (Enter в консоли).
+
+Зависимости: numpy + stdlib (+ sounddevice только для имени устройства).
 """
-
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from enum import Enum
-from typing import Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 from numpy.typing import NDArray
 
 from audio_capture import AudioCapture
 from config import Config
+from dsp_utils import pick_frame, rms
 from dtmf_decoder import DTMFDetector
-from visualizer import DTMFVisualizer
 
 logger: logging.Logger = logging.getLogger("dtmf.single_shot")
 
 
 class ShotState(Enum):
-    """Состояния машины однократного захвата."""
-
     INIT = "init"
     LISTENING = "listening"
     CAPTURED = "captured"
@@ -39,213 +42,230 @@ class ShotState(Enum):
 
 
 class SingleShotController:
-    """
-    Контроллер однократного захвата первого подтверждённого DTMF-символа.
+    """Захват первого подтверждённого DTMF-символа и выбор лучшего кадра."""
 
-    Аргументы:
-        cfg: Конфигурация.
-        source: Источник аудио (AudioCapture).
-        detector: Детектор DTMF.
-        visualizer: Визуализатор (для живого RMS).
-    """
-
-    def __init__(
-            self,
-            cfg: Config,
-            source: AudioCapture,
-            detector: DTMFDetector,
-            visualizer: Optional[DTMFVisualizer] = None,
-    ) -> None:
-        self._cfg: Config = cfg
-        self._source: AudioCapture = source
-        self._detector: DTMFDetector = detector
-        self._visualizer: Optional[DTMFVisualizer] = visualizer
+    def __init__(self, cfg: Config, source: AudioCapture, detector: DTMFDetector,
+                 visualizer=None) -> None:
+        self._cfg = cfg
+        self._source = source
+        self._detector = detector
+        self._visualizer = visualizer
         self._state: ShotState = ShotState.INIT
-        self._captured_frame: Optional[NDArray[np.float64]] = None
+        self._context: Optional[NDArray[np.float64]] = None
+        self._frame: Optional[NDArray[np.float64]] = None
+        self._frame_offset: int = 0
+        self._frame_score: float = 0.0
         self._captured_meta: Optional[Dict] = None
+        self._trigger_meta: Optional[Dict] = None
         self._noise_floor: float = 0.0
-        self._timeout_event: threading.Event = threading.Event()
-        self._capture_event: threading.Event = threading.Event()
+        self._timeout_event = threading.Event()
+        self._capture_event = threading.Event()
+        self._manual_event = threading.Event()
+        self._manual_thread: Optional[threading.Thread] = None
         self._device_name: str = "default"
 
-    # ------------------------------------------------------------------
-    # Инициализация
-    # ------------------------------------------------------------------
+    # ---------------- инициализация ----------------
+    def _resolve_device_name(self) -> str:
+        try:
+            import sounddevice as sd
+            idx = self._cfg.input_device
+            if idx is not None and idx >= 0:
+                getter = getattr(type(self._source), "get_real_device_index", None)
+                real = getter(idx) if getter else idx
+            else:
+                real = sd.default.device[0]
+            devices = sd.query_devices()
+            if real is not None and 0 <= int(real) < len(devices):
+                return str(devices[int(real)]["name"])[:48]
+        except Exception as exc:
+            logger.debug("Не удалось определить имя устройства: %s", exc)
+        return "default"
+
     def _init_noise_floor(self) -> None:
-        """
-        Измерить шумовой пол за ~0.5 с тишины.
-        Выводить живой RMS в консоль.
-        """
+        """~0.5 с тишины -> медиана RMS -> адаптивный порог детектора."""
         logger.info("Измерение шумового пола (~0.5 с)...")
-        rms_samples: list[float] = []
-        deadline: float = time.perf_counter() + 0.5
-
+        samples: List[float] = []
+        deadline = time.perf_counter() + 0.5
         while time.perf_counter() < deadline:
-            chunk: Optional[NDArray[np.float64]] = self._source.get_chunk()
-            if chunk is not None and len(chunk) > 0:
-                rms: float = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
-                rms_samples.append(rms)
-                if len(rms_samples) % 5 == 0:
-                    logger.debug("  Текущий RMS: %.4f", rms)
+            chunk = self._source.get_chunk()
+            if chunk is not None and len(chunk):
+                samples.append(rms(chunk))
+            else:
+                time.sleep(0.001)
+        self._noise_floor = float(np.median(samples)) if samples else 0.0
+        self._detector.set_noise_floor(self._noise_floor)
+        logger.info("Шумовой пол: %.4f -> порог RMS: %.4f",
+                    self._noise_floor, self._detector.threshold)
 
-        if rms_samples:
-            self._noise_floor = float(np.median(rms_samples))
-            logger.info("Шумовой пол (медиана RMS): %.4f", self._noise_floor)
+    def _start_manual_watcher(self) -> None:
+        """Ручной триггер: Enter в консоли (один поток на весь срок жизни)."""
+        if self._manual_thread is not None:
+            return
+        if not sys.stdin.isatty():
+            logger.warning("trigger=manual: stdin не tty, ручной триггер недоступен")
+            return
+
+        def _watch() -> None:
+            while True:
+                try:
+                    input()
+                except (EOFError, OSError):
+                    return
+                self._manual_event.set()
+
+        self._manual_thread = threading.Thread(target=_watch, daemon=True,
+                                               name="dtmf-manual-trigger")
+        self._manual_thread.start()
+        logger.info("Ручной триггер: нажмите Enter для захвата")
+
+    # ---------------- захват ----------------
+    def _capture(self, trigger_type: str) -> None:
+        context = np.asarray(self._source.get_history(), dtype=np.float64).ravel()
+        n_ctx = int(self._cfg.context_seconds * self._cfg.sample_rate)
+        if len(context) > n_ctx:
+            context = context[-n_ctx:]
+        N, fs = self._cfg.chunk_size, self._cfg.sample_rate
+        if self._cfg.frame_select == "best" and len(context) >= N:
+            start, score = pick_frame(context, N, fs, self._cfg.all_dtmf_freqs,
+                                      self._cfg.frame_hop)
         else:
-            self._noise_floor = 0.0
-            logger.warning("Не удалось измерить шумовой пол")
+            start, score = max(0, len(context) - N), 0.0
+        frame = context[start:start + N]
+        if len(frame) < N:
+            frame = np.pad(frame, (0, N - len(frame)))
 
-    # ------------------------------------------------------------------
-    # Основной цикл
-    # ------------------------------------------------------------------
+        self._trigger_meta = dict(self._detector.last_meta)
+        meta = self._detector.measure(frame)          # метаданные ровно по этому кадру
+        meta["trigger"] = trigger_type
+        meta["trigger_symbol"] = self._trigger_meta.get("symbol")
+        meta["frame_offset"] = start
+        meta["frame_score"] = score
+        if not meta.get("symbol"):
+            meta["symbol"] = self._trigger_meta.get("symbol")
+
+        self._context = context
+        self._frame = frame
+        self._frame_offset = start
+        self._frame_score = score
+        self._captured_meta = meta
+        self._capture_event.set()
+        logger.info("Захват: %s | кадр %d..%d (%.0f..%.0f мс), score=%.3f",
+                    trigger_type, start, start + N, 1000 * start / fs,
+                    1000 * (start + N) / fs, score)
+
     def _listening_loop(self) -> None:
-        """
-        Цикл прослушивания.
-
-        Триггеры:
-            'dtmf' — через detector.detect()
-            'level' — RMS > порога
-            'manual' — ожидает флага от клавиши (не реализован в потоке)
-        """
-        logger.info("Начало прослушивания (триггер: %s, таймаут: %.1fs)...",
+        logger.info("Прослушивание (триггер: %s, таймаут: %.1f с)...",
                     self._cfg.trigger, self._cfg.capture_timeout)
-
-        start_time: float = time.perf_counter()
-        frame_count: int = 0
-        last_rms_display: float = 0.0
-
+        start_time = time.perf_counter()
+        frames = 0
         while not self._capture_event.is_set():
-            # Проверка таймаута
-            elapsed: float = time.perf_counter() - start_time
-            if elapsed >= self._cfg.capture_timeout:
-                logger.warning("Таймаут прослушивания (%.1fs).", self._cfg.capture_timeout)
+            if time.perf_counter() - start_time >= self._cfg.capture_timeout:
+                logger.warning("Таймаут прослушивания (%.1f с)", self._cfg.capture_timeout)
                 self._timeout_event.set()
                 break
-
-            # Чтение чанка
-            chunk: Optional[NDArray[np.float64]] = self._source.get_chunk()
+            chunk = self._source.get_chunk()
             if chunk is None or len(chunk) == 0:
                 time.sleep(0.001)
                 continue
-
-            frame_count += 1
-
-            # Живой RMS
-            rms: float = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
-            if frame_count % 30 == 0:
-                logger.debug("  Live RMS: %.4f | Noise floor: %.4f", rms, self._noise_floor)
-
-            triggered: bool = False
-            trigger_type: str = ""
-
+            frames += 1
+            if frames % 30 == 0:
+                logger.debug("Live RMS: %.4f | noise floor: %.4f", rms(chunk), self._noise_floor)
             if self._cfg.trigger == "dtmf":
-                # Стандартный DTMF-детект
-                symbol: Optional[str] = self._detector.detect(chunk)
+                symbol = self._detector.detect(chunk)
                 if symbol is not None:
-                    triggered = True
-                    trigger_type = f"DTMF '{symbol}'"
-
+                    self._capture(f"DTMF '{symbol}'")
+                    break
             elif self._cfg.trigger == "level":
-                # Триггер по уровню сигнала
-                if rms > self._cfg.energy_threshold:
-                    triggered = True
-                    trigger_type = f"level (RMS={rms:.4f})"
-
+                value = rms(chunk)
+                if value > self._detector.threshold:
+                    self._capture(f"level (RMS={value:.4f})")
+                    break
             elif self._cfg.trigger == "manual":
-                # Ручной триггер — не срабатывает автоматически
-                # Ожидает нажатия клавиши в GUI (реализуется через AnalysisView)
-                pass
-
-            if triggered:
-                # Копируем аналитический фрейм + контекст из ring buffer
-                context: NDArray[np.float64] = self._source.get_history()
-                # Берём последние context_seconds из истории
-                n_context: int = int(self._cfg.context_seconds * self._cfg.sample_rate)
-                if len(context) > n_context:
-                    context = context[-n_context:]
-
-                meta: Dict = self._detector.last_meta
-                self._captured_frame = context
-                self._captured_meta = meta
-                self._capture_event.set()
-                logger.info("Захват выполнен! Триггер: %s", trigger_type)
-                break
-
+                if self._manual_event.is_set():
+                    self._manual_event.clear()
+                    self._capture("manual (Enter)")
+                    break
         if not self._capture_event.is_set():
-            logger.info("Прослушивание завершено: %d фреймов", frame_count)
+            logger.info("Прослушивание завершено: %d кадров", frames)
 
-    # ------------------------------------------------------------------
-    # Запуск
-    # ------------------------------------------------------------------
+    # ---------------- запуск ----------------
     def run(self) -> Optional[str]:
-        """
-        Запустить полный цикл однократного захвата.
-
-        Returns:
-            Обнаруженный символ или None (при таймауте).
-        """
-        # Определяем имя устройства
-        try:
-            import sounddevice as sd
-            dev_id = self._source._config.input_device
-            if dev_id == -1:
-                dev_id = sd.default.device[0]
-            all_devs = sd.query_devices()
-            if 0 <= dev_id < len(all_devs):
-                self._device_name = all_devs[dev_id]["name"][:40]
-        except Exception:
-            self._device_name = "default"
-
-        # INIT: проверка микрофона и замер шумового пола
-        logger.info("=" * 50)
-        logger.info("Single-shot mode: INIT")
-        logger.info("  Device: %s", self._device_name)
-        logger.info("  Trigger: %s", self._cfg.trigger)
-        logger.info("  Timeout: %.1fs", self._cfg.capture_timeout)
-        logger.info("=" * 50)
-
-        self._state = ShotState.INIT
-        self._init_noise_floor()
-
-        # LISTENING
-        self._state = ShotState.LISTENING
-        logger.info("LISTENING...")
-        self._listening_loop()
-
-        # CAPTURED → FROZEN
-        if self._capture_event.is_set() and self._captured_frame is not None:
-            self._state = ShotState.CAPTURED
-            self._state = ShotState.FROZEN
-            symbol: Optional[str] = self._captured_meta.get("symbol") if self._captured_meta else None
-            logger.info("FROZEN. Symbol: %s", symbol)
-            return symbol
-        else:
-            logger.warning("Не обнаружен DTMF-сигнал за %.1fs", self._cfg.capture_timeout)
-            return None
-
-    def rearm(self) -> None:
-        """Перезарядка: сброс состояния в LISTENING."""
-        logger.info("Rearm: сброс состояния → LISTENING")
         self._capture_event.clear()
         self._timeout_event.clear()
-        self._captured_frame = None
-        self._captured_meta = None
+        self._manual_event.clear()
+        self._device_name = self._resolve_device_name()
+        self._state = ShotState.INIT
+        logger.info("=" * 50)
+        logger.info("Single-shot: устройство=%s, триггер=%s, таймаут=%.1f с",
+                    self._device_name, self._cfg.trigger, self._cfg.capture_timeout)
+        logger.info("Кадр: N=%d, N·T=%.1f мс, Δf=%.2f Гц",
+                    self._cfg.chunk_size, self._cfg.frame_ms, self._cfg.df)
+        logger.info("=" * 50)
+        self._init_noise_floor()
+        if self._cfg.trigger == "manual":
+            self._start_manual_watcher()
         self._state = ShotState.LISTENING
-        # Сброс debounce-детектора
-        self._detector._reset_debounce()
         self._listening_loop()
+        if self._capture_event.is_set() and self._frame is not None:
+            self._state = ShotState.FROZEN
+            symbol = (self._captured_meta or {}).get("symbol")
+            if symbol is None and self._cfg.trigger != "dtmf":
+                symbol = "?"
+            logger.info("FROZEN. Символ: %s", symbol)
+            return symbol
+        logger.warning("DTMF не обнаружен за %.1f с", self._cfg.capture_timeout)
+        return None
 
+    def rearm(self) -> None:
+        """Только сброс состояния. Цикл запускает вызывающая сторона (main)."""
+        logger.info("Rearm: сброс состояния")
+        self._capture_event.clear()
+        self._timeout_event.clear()
+        self._manual_event.clear()
+        self._context = None
+        self._frame = None
+        self._captured_meta = None
+        self._trigger_meta = None
+        self._frame_offset = 0
+        self._detector.reset()
+        self._state = ShotState.INIT
+
+    # ---------------- свойства ----------------
     @property
     def state(self) -> ShotState:
-        """Текущее состояние машины."""
         return self._state
 
     @property
+    def captured_context(self) -> Optional[NDArray[np.float64]]:
+        """Полный контекст (~1 с)."""
+        return self._context
+
+    @property
     def captured_frame(self) -> Optional[NDArray[np.float64]]:
-        """Сохранённый захваченный фрейм."""
-        return self._captured_frame
+        """Совместимость со старым кодом: это КОНТЕКСТ, а не кадр N отсчётов."""
+        return self._context
+
+    @property
+    def analysis_frame(self) -> Optional[NDArray[np.float64]]:
+        """Выбранный аналитический кадр (N = 2^n отсчётов)."""
+        return self._frame
+
+    @property
+    def frame_offset(self) -> int:
+        return self._frame_offset
+
+    @property
+    def frame_score(self) -> float:
+        return self._frame_score
 
     @property
     def captured_meta(self) -> Optional[Dict]:
-        """Сохранённые метаданные захвата."""
         return self._captured_meta
+
+    @property
+    def device_name(self) -> str:
+        return self._device_name
+
+    @property
+    def noise_floor(self) -> float:
+        return self._noise_floor

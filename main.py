@@ -1,30 +1,30 @@
 """
-Главный модуль оркестрации DTMF-анализатора.
+Оркестрация DTMF-Analyzer.
 
-Запускает три потока:
-1. Захват аудио (sounddevice callback)
-2. Анализ DTMF (циклический опрос ring buffer)
-3. Визуализация (matplotlib FuncAnimation)
+Режимы:
+  * реального времени  : python main.py --algorithm fft --sample-rate 8000
+  * файловый           : python main.py --file signals/dtmf_all.wav --step 256
+  * однократный захват : python main.py --once --save-report
+  * генерация сигналов : python main.py --gen "123A" --play
+                         python main.py --gen-sine 1000 --out signals/sine.wav
+                         python main.py --gen-all
 
-Обеспечивает graceful shutdown при SIGINT/SIGTERM.
-
-Использование:
-    python main.py [--algorithm goertzel|fft] [--sample-rate 8000|16000]
-                   [--chunk-size 512|1024|2048|4096] [--input-device INDEX]
+Зависимости: numpy, matplotlib, sounddevice (+ опционально numba) — как и раньше.
 """
-
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
 import time
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 
+import dtmf_encoder
 from analysis_view import AnalysisView
 from audio_capture import AudioCapture
 from config import Config
@@ -37,387 +37,203 @@ logger: logging.Logger = logging.getLogger("dtmf.main")
 
 
 class DTMFAnalyzer:
-    """
-    Оркестратор DTMF-анализа в реальном времени.
+    """Захват аудио -> детектор -> визуализация, с graceful shutdown."""
 
-    Управляет жизненным циклом аудио-захвата, анализом и визуализацией.
-    Обеспечивает корректное завершение работы по сигналу.
-
-    Пример:
-        >>> config = Config()
-        >>> analyzer = DTMFAnalyzer(config)
-        >>> analyzer.run()
-    """
-
-    def __init__(
-            self,
-            config: Config,
-            file_path: Optional[str] = None,
-            realtime_factor: float = 1.0,
-            step: Optional[int] = None,
-            no_gui: bool = False,
-    ) -> None:
-        self._config: Config = config
+    def __init__(self, config: Config, file_path: Optional[str] = None,
+                 realtime_factor: float = 1.0, step: Optional[int] = None,
+                 no_gui: bool = False) -> None:
+        self._config = config
         self._file_path = file_path
         self._realtime_factor = realtime_factor
         self._step = step
-        self._file_mode: bool = file_path is not None
-
+        self._file_mode = file_path is not None
         self._audio = None
-        self._detector = None
-        self._visualizer = None
+        self._detector: Optional[DTMFDetector] = None
+        self._visualizer: Optional[DTMFVisualizer] = None
         self._running = False
-        self._analysis_thread = None
+        self._analysis_thread: Optional[threading.Thread] = None
         self._shutdown_event = threading.Event()
-        self._no_gui: bool = no_gui
+        self._no_gui = no_gui
+        self._detected_symbols: List[Tuple[float, str]] = []
+        self._frame_counter = 0
 
-        self._detected_symbols: list[tuple[float, str]] = []
-        self._frame_counter: int = 0
-
+    # ---------------- инициализация ----------------
     def _setup_components(self) -> None:
         if self._file_mode:
             logger.info("File mode: %s", self._file_path)
-            self._audio = FileSource(
-                self._file_path,
-                self._config,
-                realtime_factor=self._realtime_factor,
-                step=self._step,
-            )
-            logger.info(
-                "Загружен файл: %.2fs @ %d Hz",
-                self._audio.duration_seconds,
-                self._audio.sample_rate,
-            )
+            self._audio = FileSource(self._file_path, self._config,
+                                     realtime_factor=self._realtime_factor, step=self._step)
+            logger.info("Загружен файл: %.2f с @ %d Гц",
+                        self._audio.duration_seconds, self._audio.sample_rate)
         else:
             self._audio = AudioCapture(self._config)
             self._test_audio_device()
-
         self._detector = DTMFDetector(self._config)
         self._detector.set_callback(self._on_dtmf_detected)
-        if not self._no_gui:
-            self._visualizer = DTMFVisualizer(self._config)
-        else:
-            self._visualizer = None
-            logger.info("Headless mode: visualizer disabled")
-
-        logger.debug(
-            "Components initialized: algorithm=%s, sample_rate=%d, chunk_size=%d",
-            self._config.algorithm,
-            self._config.sample_rate,
-            self._config.chunk_size,
-        )
+        self._visualizer = None if self._no_gui else DTMFVisualizer(self._config)
+        if self._no_gui:
+            logger.info("Headless mode: визуализация отключена")
 
     def _on_dtmf_detected(self, symbol: str) -> None:
-        logger.info(">>> DTMF сигнал обнаружен! - '%s'", symbol)
+        logger.info(">>> DTMF обнаружен: '%s'", symbol)
         if self._file_mode:
-            step = self._audio._step if self._audio else self._config.chunk_size
-            time_sec = (self._frame_counter * step) / self._config.sample_rate
-            self._detected_symbols.append((time_sec, symbol))
+            step = self._step or self._config.chunk_size
+            self._detected_symbols.append((self._frame_counter * step / self._config.sample_rate,
+                                           symbol))
 
     def _test_audio_device(self) -> None:
-        """
-        Тест аудиоустройства перед запуском.
-
-        Проверяет, что устройство открываются и получает данные.
-        """
+        """Короткая проверка микрофона (2 с) с замером RMS."""
         import sounddevice as sd
-        import time as _time
-
-        all_devices = sd.query_devices()
-
-        # Определяем реальный device_id
-        if self._config.input_device == -1:
-            default_dev = sd.default.device
-            device_id = default_dev[0] if default_dev else None
-            if device_id is None or device_id == -1:
-                candidates = AudioCapture._get_input_candidates()
-                device_id = candidates[0][0] if candidates else None
-        else:
-            device_id = AudioCapture.get_real_device_index(self._config.input_device)
-
-        if device_id is None or device_id >= len(all_devices):
-            logger.warning("Cannot determine device ID for testing")
-            return
-
-        dev = all_devices[device_id]
-        sample_rate = self._config.sample_rate
-        blocksize = self._config.chunk_size
-
-        logger.info("=" * 50)
-        logger.info("Тест аудиоустройств")
-        logger.info("  Устройство: %s", dev["name"][:50])
-        logger.info("  ID устройства: %d", device_id)
-        logger.info("  Частота дискретезации: %d Hz", sample_rate)
-        logger.info("  Block size: %d", blocksize)
-        logger.info("=" * 50)
-
-        # Тест с подсчётом RMS
-        rms_values = []
-        frame_count = [0]
-
-        def test_callback(indata, frames, time_info, status):
-            frame_count[0] += 1
-            if indata is not None and len(indata) > 0:
-                if indata.ndim > 1:
-                    ch = indata[:, 0]
-                else:
-                    ch = indata
-                rms = float(np.sqrt(np.mean(np.square(ch.astype(np.float32)))))
-                rms_values.append(rms)
-
-        stream = None
         try:
-            stream = sd.InputStream(
-                device=device_id,
-                samplerate=sample_rate,
-                blocksize=blocksize,
-                channels=1,
-                callback=test_callback,
-            )
-            stream.start()
-
-            # Записываем 2 секунды
-            _time.sleep(2.0)
-
-            stream.stop()
-            stream.close()
-
-            # Анализируем результаты
-            logger.debug("  Frames received: %d", frame_count[0])
-            logger.debug("  RMS data points: %d", len(rms_values))
-
-            if rms_values:
-                avg_rms = np.mean(rms_values)
-                max_rms = max(rms_values)
-                logger.debug("  Average RMS: %.4f", avg_rms)
-                logger.debug("  Max RMS: %.4f", max_rms)
-                logger.debug("  Energy threshold: %.4f", self._config.energy_threshold)
-
-                if max_rms > 0.01:
-                    logger.debug("  Status: OK - Signal detected (microphone works)")
-                    logger.debug(
-                        "  Threshold: %.4f | Your signal: %.4f"
-                        " - ready for DTMF detection",
-                        self._config.energy_threshold,
-                        max_rms,
-                    )
-                elif max_rms > 0.001:
-                    logger.warning(
-                        "  Status: WEAK SIGNAL - Speak louder or move mic closer"
-                    )
-                    logger.debug(
-                        "  Threshold: %.4f | Your signal: %.4f",
-                        self._config.energy_threshold,
-                        max_rms,
-                    )
-                else:
-                    logger.error(
-                        "  Status: NO SIGNAL - Check microphone connection!"
-                    )
-                    logger.error(
-                        "  Try: python test_audio.py --list"
-                    )
-                    logger.error(
-                        "  Then: python test_audio.py --device <INDEX>"
-                    )
+            devices = sd.query_devices()
+            if self._config.input_device == -1:
+                default = sd.default.device
+                device_id = default[0] if default else None
+                if device_id is None or device_id == -1:
+                    candidates = AudioCapture._get_input_candidates()
+                    device_id = candidates[0][0] if candidates else None
             else:
-                logger.error("  Status: NO DATA - Callback may have failed")
+                device_id = AudioCapture.get_real_device_index(self._config.input_device)
+            if device_id is None or not (0 <= device_id < len(devices)):
+                logger.warning("Не удалось определить устройство для теста")
+                return
+            logger.info("Тест устройства: %s (id=%d, %d Гц, block=%d)",
+                        devices[device_id]["name"][:50], device_id,
+                        self._config.sample_rate, self._config.chunk_size)
+            values: List[float] = []
 
-        except Exception as e:
-            logger.error("  ERROR: %s", e)
-            import traceback
-            logger.error(traceback.format_exc())
-        finally:
-            if stream:
-                try:
-                    stream.stop()
-                    stream.close()
-                except:
-                    pass
+            def _cb(indata, frames, time_info, status) -> None:
+                if indata is not None and len(indata):
+                    ch = indata[:, 0] if indata.ndim > 1 else indata
+                    values.append(float(np.sqrt(np.mean(np.square(ch)))))
 
-        logger.info("=" * 50)
+            with sd.InputStream(device=device_id, samplerate=self._config.sample_rate,
+                                blocksize=self._config.chunk_size, channels=1, callback=_cb):
+                time.sleep(2.0)
+            if not values:
+                logger.error("Нет данных с микрофона (callback не вызывался)")
+            elif max(values) > 0.01:
+                logger.info("Микрофон OK: max RMS=%.4f (порог %.4f)",
+                            max(values), self._config.energy_threshold)
+            elif max(values) > 0.001:
+                logger.warning("Слабый сигнал: max RMS=%.4f — прибавьте усиление", max(values))
+            else:
+                logger.error("Сигнала нет: max RMS=%.5f — проверьте микрофон", max(values))
+        except Exception as exc:
+            logger.error("Ошибка теста аудиоустройства: %s", exc)
 
+    # ---------------- основной цикл ----------------
     def _analysis_loop(self) -> None:
         logger.info("Analysis loop started")
-        last_update = time.perf_counter()
-        update_interval = 0.05
+        last_update = last_stats = time.perf_counter()
         self._frame_counter = 0
-        last_stats = time.perf_counter()
-
         while not self._shutdown_event.is_set():
             try:
-                # Realtime: проверка живости потока (только не в файловом режиме)
                 if not self._file_mode and self._audio and not self._audio._running:
-                    logger.warning("Audio stream stopped, attempting restart...")
-                    if self._audio.restart():
-                        logger.info("Audio stream restarted successfully")
-                    else:
-                        logger.error("Failed to restart audio stream")
+                    logger.warning("Аудиопоток остановлен, перезапуск...")
+                    if not self._audio.restart():
+                        logger.error("Не удалось перезапустить аудиопоток")
                         break
-
                 chunk = self._audio.get_chunk() if self._audio else None
                 if chunk is None:
                     if self._file_mode:
-                        logger.info("File analysis complete (EOF)")
+                        logger.info("Файл обработан полностью (EOF)")
                         break
                     time.sleep(0.001)
                     continue
-
                 self._frame_counter += 1
                 symbol = self._detector.detect(chunk) if self._detector else None
-
                 now = time.perf_counter()
-                if now - last_update >= update_interval and self._visualizer is not None:
-                    energies = self._detector.last_energies if self._detector else {}
+                if self._visualizer is not None and now - last_update >= 0.05:
                     self._visualizer.update(
                         audio_data=chunk,
-                        energies=energies,
+                        energies=self._detector.last_energies if self._detector else {},
                         detected_symbol=symbol,
                         state_label=self._detector.state.value if self._detector else "IDLE",
                     )
                     last_update = now
-
-                # Периодическая статистика
-                now = time.perf_counter()
                 if now - last_stats >= 5.0:
                     if self._file_mode:
-                        logger.info(
-                            "File: %.1f%% | %d frames | %d detected",
-                            self._audio.progress * 100,
-                            self._frame_counter,
-                            len(self._detected_symbols),
-                        )
+                        logger.info("Файл: %.1f%% | кадров %d | найдено %d",
+                                    self._audio.progress * 100, self._frame_counter,
+                                    len(self._detected_symbols))
                     else:
                         stats = self._audio.get_stats() if self._audio else {}
-                        logger.info(
-                            "Аудио: %.1fs | %d кадров | %.1f fps",
-                            stats.get("elapsed_seconds", 0),
-                            stats.get("frames", 0),
-                            stats.get("fps", 0),
-                        )
+                        logger.info("Аудио: %.1f с | кадров %d | %.1f fps",
+                                    stats.get("elapsed_seconds", 0), stats.get("frames", 0),
+                                    stats.get("fps", 0))
                     last_stats = now
-
             except Exception as exc:
-                logger.error("Error in analysis loop: %s", exc)
+                logger.error("Ошибка в цикле анализа: %s", exc)
                 time.sleep(0.1)
-
         self._shutdown_event.set()
 
-    def _signal_handler(self, signum, frame) -> None:  # type: ignore[no-untyped-def]
-        """
-        Обработчик сигналов для graceful shutdown.
-
-        Args:
-            signum: Номер сигнала.
-            frame: Фрейм вызова.
-        """
-        sig_name = signal.Signals(signum).name
-        logger.info("Received signal %s, shutting down...", sig_name)
+    def _signal_handler(self, signum, frame) -> None:
+        logger.info("Сигнал %s, завершение...", signal.Signals(signum).name)
         self.stop()
 
     def run(self) -> None:
-        """
-        Запустить полный цикл DTMF-анализа.
-
-        Запускает аудио-захват, визуализацию и анализ.
-        Блокирует поток до получения сигнала завершения.
-        """
         logger.info("=" * 60)
-        logger.info("DTMF Analyzer starting")
-        logger.info("  Алгоритм: %s", self._config.algorithm)
-        logger.info("  Частота дискретизации: %d Hz", self._config.sample_rate)
+        logger.info("DTMF Analyzer: алгоритм=%s, fs=%d Гц, N=%d (N·T=%.1f мс, Δf=%.2f Гц)",
+                    self._config.algorithm, self._config.sample_rate,
+                    self._config.chunk_size, self._config.frame_ms, self._config.df)
         logger.info("=" * 60)
-
-        # Настраиваем обработчики сигналов
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
-
         self._running = True
         self._shutdown_event.clear()
-
         try:
             self._setup_components()
-
             if self._audio:
-                self._audio.start()  # <-- NEW: явный старт
-
+                self._audio.start()
             if self._visualizer is not None:
                 self._visualizer.start()
-
-            self._analysis_thread = threading.Thread(
-                target=self._analysis_loop,
-                daemon=True,
-                name="dtmf-analysis",
-            )
+            self._analysis_thread = threading.Thread(target=self._analysis_loop,
+                                                     daemon=True, name="dtmf-analysis")
             self._analysis_thread.start()
-
-            logger.debug("DTMF Analyzer запущен")
             while self._running and not self._shutdown_event.is_set():
                 self._shutdown_event.wait(timeout=0.05)
-                if (self._visualizer is not None
-                        and self._visualizer._fig is not None):
+                if self._visualizer is not None and self._visualizer._fig is not None:
                     self._visualizer._fig.canvas.flush_events()
-
-            if not self._running and not self._shutdown_event.is_set():
-                stats = self._audio.get_stats() if self._audio else {}
-                logger.error("DTMF Analyzer stopped unexpectedly! stats=%s", stats)
-
-            # NEW: дождаться анализа и показать финальный отчёт
             if self._analysis_thread and self._analysis_thread.is_alive():
                 self._analysis_thread.join(timeout=2.0)
-
             if self._file_mode:
                 self._show_final_results()
-
         except Exception as exc:
             logger.error("Fatal error: %s", exc, exc_info=True)
         finally:
             self.stop()
 
     def _show_final_results(self) -> None:
-        """Печать последовательности и показ финального статического графика."""
         print("\n" + "=" * 60)
-        print("Обнаружен DTMF сигнал:")
-        print("=" * 60)
+        print("Обнаруженные DTMF-символы:")
         if self._detected_symbols:
-            for time_sec, symbol in self._detected_symbols:
-                print(f"  [{time_sec:8.3f}s] '{symbol}'")
-            sequence = "".join(s for _, s in self._detected_symbols)
+            for t, sym in self._detected_symbols:
+                print(f"  [{t:8.3f} s] '{sym}'")
             print("=" * 60)
-            print(f"Последовательность: {sequence}")
+            print("Последовательность: " + "".join(s for _, s in self._detected_symbols))
         else:
-            print("  Не обнаружено DTMF сигналов.")
+            print("  Ничего не обнаружено.")
         print("=" * 60)
-
         if self._visualizer is not None and self._audio is not None:
             try:
-                self._visualizer.finalize(
-                    self._audio.audio_data,
-                    self._detected_symbols,
-                    self._config.sample_rate,
-                )
+                self._visualizer.finalize(self._audio.audio_data, self._detected_symbols,
+                                          self._config.sample_rate)
             except Exception as exc:
-                logger.error("Error finalizing visualizer: %s", exc, exc_info=True)
+                logger.error("Ошибка финального графика: %s", exc, exc_info=True)
 
     def stop(self) -> None:
-        """Остановить все компоненты и освободить ресурсы."""
         if not self._running:
             return
-
-        logger.info("Stopping DTMF Analyzer...")
+        logger.info("Остановка...")
         self._running = False
         self._shutdown_event.set()
-
-        # Ждём поток анализа
         if self._analysis_thread and self._analysis_thread.is_alive():
             self._analysis_thread.join(timeout=2.0)
-
-        # Останавливаем компоненты
         if self._visualizer:
             self._visualizer.stop()
         if self._audio:
             self._audio.stop()
-
         logger.info("DTMF Analyzer остановлен")
 
 
@@ -425,161 +241,121 @@ class DTMFAnalyzer:
 # CLI
 # ---------------------------------------------------------------------------
 def parse_args() -> argparse.Namespace:
-    """
-    Парсинг аргументов командной строки.
-
-    Returns:
-        Namespace с аргументами.
-    """
-    parser = argparse.ArgumentParser(
-        description="DTMF Analyzer — Real-time Dual-Tone Multi-Frequency Detection",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-
-
-    parser.add_argument(
-        "--file",
-        type=str,
-        default=None,
-        help="Analyze WAV file instead of microphone",
-    )
-
-    parser.add_argument(
-        "--realtime-factor",
-        type=float,
-        default=1.0,
-        help="File playback speed: 1.0=realtime, 0=max speed, >1 faster",
-    )
-
-    parser.add_argument(
-        "--no-gui",
-        action="store_true",
-        help="Headless mode: no matplotlib window (for Raspberry Pi without display)",
-    )
-    parser.add_argument(
-        "--pi",
-        action="store_true",
-        help="Raspberry Pi profile: slower viz, smaller figure, lower DPI",
-    )
-
-    parser.add_argument(
-        "--step",
-        type=int,
-        default=None,
-        help="Step between chunks (default: chunk-size). "
-             "Use smaller step (e.g. 256) for short DTMF tones.",
-    )
-    parser.add_argument(
-        "--algorithm",
-        choices=["goertzel", "fft"],
-        default="goertzel",
-        help="Algorithm for DTMF detection",
-    )
-    parser.add_argument(
-        "--sample-rate",
-        type=int,
-        choices=[8000, 16000],
-        default=8000,
-        help="Sample rate in Hz",
-    )
-    parser.add_argument(
-        "--chunk-size",
-        type=int,
-        choices=[512, 1024, 2048, 4096],
-        default=1024,
-        help="Audio chunk size (samples)",
-    )
-    parser.add_argument(
-        "--host-api",
-        choices=["WASAPI", "ASIO", "CoreAudio", "DirectSound", "MME", "WaveIn"],
-        default=None,
-        help="Force specific host API (for troubleshooting)",
-    )
-    parser.add_argument(
-        "--list-devices",
-        action="store_true",
-        help="List available audio devices and exit",
-    )
-    parser.add_argument(
-        "--input-device",
-        type=int,
-        default=-1,
-        help="Audio input device index (-1 = default)",
-    )
-    parser.add_argument(
-        "--threshold",
-        type=float,
-        default=None,
-        help="Energy threshold (RMS) for noise gating",
-    )
-    parser.add_argument(
-        "--log-level",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        default="INFO",
-        help="Logging level",
-    )
-
-    # --- Однократный захват (--once) ---
-    parser.add_argument(
-        "--once",
-        action="store_true",
-        help="Single-shot mode: capture first DTMF symbol and show detailed report",
-    )
-    parser.add_argument(
-        "--trigger",
-        choices=["dtmf", "manual", "level"],
-        default="dtmf",
-        help="Capture trigger: 'dtmf' (first DTMF), 'level' (RMS > threshold), 'manual' (key press)",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=float,
-        default=30.0,
-        help="Max listening time in single-shot mode (seconds)",
-    )
-    parser.add_argument(
-        "--save-report",
-        action="store_true",
-        help="Save report (PNG + WAV + JSON) in single-shot mode",
-    )
-    return parser.parse_args()
+    p = argparse.ArgumentParser(
+        description="DTMF Analyzer — детектор и кодер DTMF",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--file", type=str, default=None, help="Анализ WAV вместо микрофона")
+    p.add_argument("--realtime-factor", type=float, default=1.0)
+    p.add_argument("--step", type=int, default=None, help="Шаг между кадрами (перекрытие)")
+    p.add_argument("--no-gui", action="store_true", help="Без окна matplotlib")
+    p.add_argument("--pi", action="store_true", help="Профиль Raspberry Pi")
+    p.add_argument("--algorithm", choices=["goertzel", "fft"], default="fft")
+    p.add_argument("--sample-rate", type=int, choices=[8000, 16000], default=8000)
+    p.add_argument("--chunk-size", type=int, choices=[512, 1024, 2048, 4096], default=1024)
+    p.add_argument("--host-api", choices=["WASAPI", "ASIO", "CoreAudio", "DirectSound",
+                                          "MME", "WaveIn"], default=None)
+    p.add_argument("--list-devices", action="store_true")
+    p.add_argument("--input-device", type=int, default=-1)
+    p.add_argument("--threshold", type=float, default=None, help="Порог RMS")
+    p.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], default="INFO")
+    p.add_argument("--frame-select", choices=["best", "last"], default="best",
+                   help="Как выбрать аналитический кадр внутри контекста")
+    p.add_argument("--no-freq-check", action="store_true",
+                   help="Отключить проверку допуска частоты ±1.5 %%")
+    # однократный захват
+    p.add_argument("--once", action="store_true", help="Захват первого символа + отчёт")
+    p.add_argument("--trigger", choices=["dtmf", "manual", "level"], default="dtmf")
+    p.add_argument("--timeout", type=float, default=30.0)
+    p.add_argument("--save-report", action="store_true")
+    p.add_argument("--report-dir", type=str, default="reports")
+    # кодер / генератор
+    p.add_argument("--gen", type=str, default=None, help="Сгенерировать последовательность, напр. '123A'")
+    p.add_argument("--gen-sine", type=float, default=None, help="Сгенерировать синус, Гц")
+    p.add_argument("--gen-all", action="store_true", help="Полный набор тестовых WAV")
+    p.add_argument("--tone-ms", type=float, default=300.0)
+    p.add_argument("--pause-ms", type=float, default=200.0)
+    p.add_argument("--amp", type=float, default=0.25, help="Амплитуда КАЖДОГО тона")
+    p.add_argument("--twist-db", type=float, default=0.0)
+    p.add_argument("--dur", type=float, default=0.5, help="Длительность синуса, с")
+    p.add_argument("--out", type=str, default=None)
+    p.add_argument("--out-dir", type=str, default="signals")
+    p.add_argument("--play", action="store_true", help="Проиграть сгенерированное в динамик")
+    p.add_argument("--output-device", type=int, default=None)
+    return p.parse_args()
 
 
 def _select_input_device() -> int:
-    """
-    Интерактивный выбор входного аудиоустройства.
-
-    Returns:
-        Display-индекс устройства (0, 1, 2, ...).
-    """
     AudioCapture.list_devices()
     try:
-        choice = input("Enter device display index (or -1 for default): ").strip()
-        return int(choice)
+        return int(input("Enter device display index (or -1 for default): ").strip())
     except (ValueError, EOFError):
         return -1
 
-#Примеры использования
-# Прогон в реальном времени с графиками
-#python main.py --file test_dtmf.wav
 
-# Максимальная скорость (для отладки)
-#python main.py --file test_dtmf.wav --realtime-factor 0
+def _generate(args: argparse.Namespace) -> None:
+    """Режим кодера: сгенерировать WAV (и, опционально, проиграть)."""
+    fs = args.sample_rate
+    if args.gen_all:
+        dtmf_encoder.build_test_set(args.out_dir, fs, args.tone_ms, args.pause_ms, args.amp)
+        print(f"Набор сигналов сохранён в '{args.out_dir}'", file=sys.stderr)
+        return
+    if args.gen_sine is not None:
+        x = dtmf_encoder.sine(args.gen_sine, args.dur, max(args.amp, 0.5), fs)
+        path = args.out or os.path.join(args.out_dir, f"sine_{int(args.gen_sine)}.wav")
+    else:
+        x = dtmf_encoder.sequence(list(args.gen), args.tone_ms, args.pause_ms,
+                                  args.amp, fs, twist_db=args.twist_db)
+        path = args.out or os.path.join(args.out_dir, "dtmf_seq.wav")
+    dtmf_encoder.write_wav(path, x, fs)
+    print(f"Saved: {path} ({len(x) / fs:.2f} s, peak {np.max(np.abs(x)):.3f})", file=sys.stderr)
+    if args.play:
+        dtmf_encoder.play(x, fs, args.output_device)
 
-# С перекрытием окон (важно для коротких тонов < ~200 мс)
-#python main.py --file test_dtmf.wav --step 256
 
-# С пониженным порогом (если запись тихая)
-#python main.py --file quiet.wav --threshold 0.02
+def _run_once(config: Config) -> None:
+    """Однократный захват с циклом: R — перезахват, S — сохранить, Q — выход."""
+    audio = AudioCapture(config)
+    audio.start()
+    detector = DTMFDetector(config)
+    controller = SingleShotController(config, audio, detector)
+    try:
+        while True:
+            symbol = controller.run()
+            frame = controller.analysis_frame
+            if symbol is None or frame is None:
+                print("DTMF не обнаружен за отведённое время.", file=sys.stderr)
+                break
+            view = AnalysisView(config, controller.captured_context, frame,
+                                controller.captured_meta or {},
+                                device_name=controller.device_name,
+                                frame_offset=controller.frame_offset)
+            view.show()
+            if config.save_report:
+                print(f"Report saved to: {view.save_report(config.report_dir)}", file=sys.stderr)
+            key = view.wait_for_key(save_dir=config.report_dir)
+            if view.saved_path:
+                print(f"Report saved to: {view.saved_path}", file=sys.stderr)
+            print(f"Detected symbol: '{symbol}' | кадр {controller.frame_offset}"
+                  f"..{controller.frame_offset + len(frame)}", file=sys.stderr)
+            view.close()
+            if key in ("r", "R"):
+                controller.rearm()
+                continue
+            break
+    finally:
+        audio.stop()
+
 
 def main() -> None:
     args = parse_args()
-
+    logging.getLogger().setLevel(getattr(logging, args.log_level))
     if args.list_devices:
         AudioCapture.list_devices()
         sys.exit(0)
+    if args.gen or args.gen_sine is not None or args.gen_all:
+        _generate(args)
+        return
 
-    # В файловом режиме sample_rate должен совпадать с файлом
     sample_rate = args.sample_rate
     if args.file:
         try:
@@ -588,109 +364,43 @@ def main() -> None:
             print(f"ERROR: {exc}", file=sys.stderr)
             sys.exit(1)
         if file_sr != args.sample_rate:
-            print(
-                f"WARNING: file sample rate is {file_sr} Hz, "
-                f"using it instead of requested {args.sample_rate} Hz.",
-                file=sys.stderr,
-            )
+            print(f"WARNING: частота файла {file_sr} Гц, использую её вместо {args.sample_rate} Гц.",
+                  file=sys.stderr)
         sample_rate = file_sr
 
-    # Интерактивный выбор устройства только в realtime-режиме
     input_device = args.input_device
-    if not args.file and input_device == -1 and sys.stdin.isatty():
+    if not args.file and not args.once and input_device == -1 and sys.stdin.isatty():
         input_device = _select_input_device()
 
-    logging.getLogger().setLevel(getattr(logging, args.log_level))
-
-    config = Config(
-        sample_rate=sample_rate,
-        chunk_size=args.chunk_size,
-        algorithm=args.algorithm,
-        input_device=input_device,
-    )
+    config = Config(sample_rate=sample_rate, chunk_size=args.chunk_size,
+                    algorithm=args.algorithm, input_device=input_device)
     if args.threshold is not None:
         object.__setattr__(config, "energy_threshold", args.threshold)
-
+    object.__setattr__(config, "frame_select", args.frame_select)
+    if args.no_freq_check:
+        object.__setattr__(config, "check_frequency", False)
     if args.pi:
-        # RPi: снижаем нагрузку на визуализацию
         object.__setattr__(config, "viz_update_ms", 100)
         object.__setattr__(config, "viz_figsize", (6.0, 4.0))
         object.__setattr__(config, "viz_dpi", 80)
-        print("[--pi] Visualizer: 10 FPS, 6x4\", 80 DPI", file=sys.stderr)
+        object.__setattr__(config, "report_figsize", (11.0, 8.0))
+        object.__setattr__(config, "report_dpi", 80)
+        print("[--pi] Облегчённая визуализация", file=sys.stderr)
 
-    # --- Однократный захват ---
     if args.once:
         if args.file:
-            print("ERROR: --once mode requires microphone only. Use without --file.",
-                  file=sys.stderr)
+            print("ERROR: --once работает только с микрофоном (без --file).", file=sys.stderr)
             sys.exit(1)
-
-        # Применяем новые поля Config
         object.__setattr__(config, "once_mode", True)
         object.__setattr__(config, "trigger", args.trigger)
         object.__setattr__(config, "capture_timeout", args.timeout)
         object.__setattr__(config, "save_report", args.save_report)
-        object.__setattr__(config, "report_dir", "reports")
-
-        # Создаём аудио-захват
-        audio_capture = AudioCapture(config)
-        audio_capture.start()
-
-        # Создаём детектор
-        detector = DTMFDetector(config)
-
-        # Запускаем контроллер однократного захвата
-        controller = SingleShotController(config, audio_capture, detector)
-        symbol = controller.run()
-
-        if symbol is not None and controller.captured_frame is not None:
-            # Показываем отчёт
-            view = AnalysisView(
-                cfg=config,
-                context_data=controller.captured_frame,
-                frame_data=controller.captured_frame[-config.chunk_size:],
-                meta=controller.captured_meta or {},
-                device_name=audio_capture._config.input_device or "default",
-            )
-            view.show()
-
-            # Ожидание клавиши
-            key = view.wait_for_key()
-            if key in ('s', 'S'):
-                saved_path = view.save_report(config.report_dir)
-                print(f"Report saved to: {saved_path}", file=sys.stderr)
-            elif key in ('r', 'R'):
-                # Перезахват
-                controller.rearm()
-                new_symbol = controller.run()
-                if new_symbol is not None and controller.captured_frame is not None:
-                    view = AnalysisView(
-                        cfg=config,
-                        context_data=controller.captured_frame,
-                        frame_data=controller.captured_frame[-config.chunk_size:],
-                        meta=controller.captured_meta or {},
-                        device_name=audio_capture._config.input_device or "default",
-                    )
-                    view.show()
-                    key2 = view.wait_for_key()
-                    if key2 in ('s', 'S'):
-                        saved_path = view.save_report(config.report_dir)
-                        print(f"Report saved to: {saved_path}", file=sys.stderr)
-            print(f"\nDetected symbol: '{symbol}'", file=sys.stderr)
-        else:
-            print("No DTMF symbol detected within timeout.", file=sys.stderr)
-
-        audio_capture.stop()
+        object.__setattr__(config, "report_dir", args.report_dir)
+        _run_once(config)
         return
 
-    # --- Обычный режим ---
-    analyzer = DTMFAnalyzer(
-        config,
-        file_path=args.file,
-        realtime_factor=args.realtime_factor,
-        step=args.step,
-    )
-    analyzer.run()
+    DTMFAnalyzer(config, file_path=args.file, realtime_factor=args.realtime_factor,
+                 step=args.step, no_gui=args.no_gui).run()
 
 
 if __name__ == "__main__":
