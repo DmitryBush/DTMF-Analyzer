@@ -262,6 +262,10 @@ def parse_args() -> argparse.Namespace:
                    help="Как выбрать аналитический кадр внутри контекста")
     p.add_argument("--no-freq-check", action="store_true",
                    help="Отключить проверку допуска частоты ±1.5 %%")
+    p.add_argument("--overview-ms", type=float, default=300.0,
+                   help="Окно обзора вокруг кадра на 1-м графике, мс")
+    p.add_argument("--zoom-ms", type=float, default=10.0,
+                   help="Сколько мс показывать крупным планом на 2-м графике")
     # однократный захват
     p.add_argument("--once", action="store_true", help="Захват первого символа + отчёт")
     p.add_argument("--trigger", choices=["dtmf", "manual", "level"], default="dtmf")
@@ -333,8 +337,8 @@ def _run_once(config: Config) -> None:
             if config.save_report:
                 print(f"Report saved to: {view.save_report(config.report_dir)}", file=sys.stderr)
             key = view.wait_for_key(save_dir=config.report_dir)
-            if view.saved_path:
-                print(f"Report saved to: {view.saved_path}", file=sys.stderr)
+            for path in view.saved_paths:
+                print(f"Report saved to: {path}", file=sys.stderr)
             print(f"Detected symbol: '{symbol}' | кадр {controller.frame_offset}"
                   f"..{controller.frame_offset + len(frame)}", file=sys.stderr)
             view.close()
@@ -369,7 +373,7 @@ def main() -> None:
         sample_rate = file_sr
 
     input_device = args.input_device
-    if not args.file and not args.once and input_device == -1 and sys.stdin.isatty():
+    if not args.file and input_device == -1 and sys.stdin.isatty():
         input_device = _select_input_device()
 
     config = Config(sample_rate=sample_rate, chunk_size=args.chunk_size,
@@ -377,13 +381,15 @@ def main() -> None:
     if args.threshold is not None:
         object.__setattr__(config, "energy_threshold", args.threshold)
     object.__setattr__(config, "frame_select", args.frame_select)
+    object.__setattr__(config, "overview_ms", args.overview_ms)  # ← добавить
+    object.__setattr__(config, "zoom_ms", args.zoom_ms)  # ← добавить
     if args.no_freq_check:
         object.__setattr__(config, "check_frequency", False)
     if args.pi:
         object.__setattr__(config, "viz_update_ms", 100)
         object.__setattr__(config, "viz_figsize", (6.0, 4.0))
         object.__setattr__(config, "viz_dpi", 80)
-        object.__setattr__(config, "report_figsize", (11.0, 8.0))
+        object.__setattr__(config, "window_figsize", (8.0, 4.5))
         object.__setattr__(config, "report_dpi", 80)
         print("[--pi] Облегчённая визуализация", file=sys.stderr)
 

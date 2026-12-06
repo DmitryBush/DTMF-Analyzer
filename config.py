@@ -102,7 +102,14 @@ class Config:
     spectrum_db: bool = True
     show_samples: bool = True
     show_two_sided: bool = True
-    zoom_inset_ms: float = 10.0
+    zoom_inset_ms: float = 10.0  # ← эта строка уже есть, можно оставить
+    # ↓ ДОБАВИТЬ:
+    window_figsize: Tuple[float, float] = (9.5, 5.5)
+    """Размер КАЖДОГО отдельного окна отчёта, дюймы."""
+    overview_ms: float = 300.0
+    """Окно обзора вокруг кадра на 1-м графике, мс (кадр = 128 мс при N=1024/fs=8000)."""
+    zoom_ms: float = 10.0
+    """Сколько мс показывать крупным планом на 2-м графике (10 мс = 80 отсчётов)."""
     """Длина врезки на панели Zoom, мс (чтобы отсчёты читались глазами)."""
     report_figsize: Tuple[float, float] = (14.0, 10.0)
     report_dpi: int = 100
